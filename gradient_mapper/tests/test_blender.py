@@ -7,18 +7,22 @@ gm.register()
 s=bpy.context.scene.gradient_mapper
 assert s.bounds == 'SELECTION'
 assert s.projection == 'TOP_DOWN'
+assert s.x_scale == 'ZERO'
+assert s.uv_boundary == 'CLAMP'
+assert s.ao_enabled is False
+assert s.resolution == '128'
 assert gm.parse_suffix("Chronolith_128x8.png")== (128,8)
 assert gm.parse_suffix("Chronolith_128x8.png.001")== (128,8)
 assert bpy.ops.gm.generate_map()=={'FINISHED'}
 im=s.image
-assert tuple(im.size)==(32,128)
+assert tuple(im.size)==(128,128)
 assert im.packed_file
 assert s.bands==4
 path=str(pathlib.Path(tempfile.mkdtemp())/"Test_128x4.png")
 assert bpy.ops.gm.save_map(filepath=path)=={'FINISHED'}
 assert pathlib.Path(path).exists()
 assert bpy.ops.gm.load_map(filepath=path)=={'FINISHED'}
-assert s.bands==4 and s.resolution==128
+assert s.bands==4 and s.resolution=='128'
 s.image=im
 # Explicit preset reconstructs a four-band atlas even after changing options.
 s.bands=8
@@ -27,6 +31,14 @@ assert s.bands==4 and s.index==0
 assert s.image.name.startswith('Gradient_4Color_128x4')
 for i,expected in enumerate(gm.DEFAULTS):
     assert all(abs(s.colors[i].mid[c]-expected[1][c])<1e-5 for c in range(3))
+# All generator resolutions are square, including the smallest power of two.
+s.resolution='8'
+assert bpy.ops.gm.generate_map()=={'FINISHED'}
+assert tuple(s.image.size)==(8,8)
+s.resolution='512'
+assert bpy.ops.gm.generate_map()=={'FINISHED'}
+assert tuple(s.image.size)==(512,512)
+s.resolution='128'
 s.image=im
 obj=bpy.context.object
 bpy.ops.object.mode_set(mode='EDIT')
@@ -171,6 +183,27 @@ bpy.ops.mesh.select_all(action='DESELECT')
 bm.faces[1].select_set(True)
 assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
 assert close(sorted(l[uv].uv.y for l in bm.faces[1].loops),[0,0,1,1])
+# v0.5.0: X Scale, using selected bounds independently of the whole object.
+s.x_scale='INDEX'; s.index=1
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+xs=sorted(l[uv].uv.x for l in bm.faces[1].loops)
+assert xs[0] >= .25 and xs[-1] <= .5 and xs[-1]-xs[0] > .20, xs
+# Moving to another band keeps the intra-cell X shape and Y shading.
+ys_before=[l[uv].uv.y for l in bm.faces[1].loops]
+assert bpy.ops.gm.select_band(index=2)=={'FINISHED'}
+shifted=sorted(l[uv].uv.x for l in bm.faces[1].loops)
+assert close(shifted,[x+.25 for x in xs]),(xs,shifted)
+assert close([l[uv].uv.y for l in bm.faces[1].loops],ys_before)
+# One spans the whole atlas and isn't constrained by the selected index.
+s.x_scale='ONE'
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+full=sorted(l[uv].uv.x for l in bm.faces[1].loops)
+assert full[0]<.01 and full[-1]>.99, full
+assert bpy.ops.gm.select_band(index=3)=={'FINISHED'}
+assert close(sorted(l[uv].uv.x for l in bm.faces[1].loops),full)
+s.x_scale='ZERO'
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+assert close([l[uv].uv.x for l in bm.faces[1].loops],[.875]*len(bm.faces[1].loops))
 bpy.ops.object.mode_set(mode='OBJECT')
 # Bent open-sleeve geometry: Topology Flow follows edge distance instead of
 # collapsing to absolute world-height projection.
