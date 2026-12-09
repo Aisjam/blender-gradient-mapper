@@ -5,6 +5,8 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2]))
 import gradient_mapper as gm
 gm.register()
 s=bpy.context.scene.gradient_mapper
+assert s.bounds == 'SELECTION'
+assert s.projection == 'TOP_DOWN'
 assert gm.parse_suffix("Chronolith_128x8.png")== (128,8)
 assert gm.parse_suffix("Chronolith_128x8.png.001")== (128,8)
 assert bpy.ops.gm.generate_map()=={'FINISHED'}
@@ -17,6 +19,14 @@ assert bpy.ops.gm.save_map(filepath=path)=={'FINISHED'}
 assert pathlib.Path(path).exists()
 assert bpy.ops.gm.load_map(filepath=path)=={'FINISHED'}
 assert s.bands==4 and s.resolution==128
+s.image=im
+# Explicit preset reconstructs a four-band atlas even after changing options.
+s.bands=8
+assert bpy.ops.gm.generate_preset()=={'FINISHED'}
+assert s.bands==4 and s.index==0
+assert s.image.name.startswith('Gradient_4Color_128x4')
+for i,expected in enumerate(gm.DEFAULTS):
+    assert all(abs(s.colors[i].mid[c]-expected[1][c])<1e-5 for c in range(3))
 s.image=im
 obj=bpy.context.object
 bpy.ops.object.mode_set(mode='EDIT')
@@ -127,6 +137,7 @@ bpy.ops.mesh.select_all(action='SELECT')
 s.height_mix=1.; s.bounds='ISLANDS'
 assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
 bm=bmesh.from_edit_mesh(mesh)
+bm.verts.index_update()
 uv=bm.loops.layers.uv.get(gm.UV_NAME)
 for f in bm.faces:
     assert close(sorted(l[uv].uv.y for l in f.loops),[0,0,1,1])
@@ -140,6 +151,41 @@ bpy.ops.mesh.select_all(action='DESELECT')
 bm.faces[1].select_set(True)
 assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
 assert close(sorted(l[uv].uv.y for l in bm.faces[1].loops),[0,0,1,1])
+bpy.ops.object.mode_set(mode='OBJECT')
+# Bent open-sleeve geometry: Topology Flow follows edge distance instead of
+# collapsing to absolute world-height projection.
+centers=[(0,0,0),(1,0,.25),(1.6,0,.95),(1.7,1,.4)]
+vertices=[]
+for x,y,z in centers:
+    for dy,dz in [(-.2,-.2),(.2,-.2),(.2,.2),(-.2,.2)]:
+        vertices.append((x,y+dy,z+dz))
+faces=[]
+for ring in range(3):
+    for j in range(4):
+        faces.append((ring*4+j,ring*4+(j+1)%4,
+                      (ring+1)*4+(j+1)%4,(ring+1)*4+j))
+mesh=bpy.data.meshes.new('Bent sleeve')
+mesh.from_pydata(vertices,[],faces)
+sleeve=bpy.data.objects.new('Bent sleeve',mesh)
+bpy.context.collection.objects.link(sleeve)
+bpy.ops.object.select_all(action='DESELECT')
+sleeve.select_set(True)
+bpy.context.view_layer.objects.active=sleeve
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='SELECT')
+s.projection='TOPO_FLOW'; s.bounds='SELECTION'
+s.height_mix=1.; s.ao_enabled=False
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+bm=bmesh.from_edit_mesh(mesh)
+uv=bm.loops.layers.uv.get(gm.UV_NAME)
+ring_values={i:[] for i in range(4)}
+for face in bm.faces:
+    for l in face.loops:
+        ring_values[l.vert.index//4].append(l[uv].uv.y)
+ring_means=[sum(ring_values[i])/len(ring_values[i]) for i in range(4)]
+assert ring_means[0]<ring_means[1]<ring_means[2]<ring_means[3],ring_means
+assert ring_means[0]<.01 and ring_means[3]>.8
+s.projection='TOP_DOWN'
 bpy.ops.object.mode_set(mode='OBJECT')
 # Page navigation never changes the selected band or geometry.
 s.bands=24
