@@ -1,10 +1,10 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.1.1
+# Gradient Mapper — v0.2.0
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
-UV shading to selected mesh faces, with raycast ambient occlusion and precision
-UV tools. Material profiles share one image and one unlit material per atlas.
+UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
+projection and precision UV tools. Material profiles share one image and one unlit material per atlas.
 No external packages or runtime shader are required in your game.
 
 ## Install
@@ -22,6 +22,7 @@ verified.
 
 ## Gradient map
 
+- **4-Colour Preset** creates a fresh atlas ordered **Mid Grey / Blue / Red / Yellow**; each band has a shadow, midtone, and highlight ramp. Colours are based on the user's reference palette, and are not flat horizontal stripes. The midtone sits at V=0.5.
 - Generate Map makes a packed single image with four editable bands by default.
   Default height 128 px; each band is 8 px wide (actual image 32 × 128).
 - Load Map imports an existing single image; you can also select a Blender
@@ -61,7 +62,7 @@ Click any button to write U and V for selected faces immediately.
 | Glossy | Concentrated bright band |
 | Brushed | Repeated narrow highlights |
 | Toon | Quantised tonal values at mesh corners |
-| Solid Shaded | Uniform V (default .65); ignores AO |
+| Solid Shaded | Uniform V (default .50); ignores AO |
 
 Projection uses world coordinates, including non-applied object transforms.
 Selection bounds are measured per selected object, regardless of its position
@@ -70,6 +71,32 @@ its own height range. **Object** uses full object height. A horizontal region
 with no height range falls back to normal lighting. Height influence (Advanced)
 controls height vs normal lighting; 100% height maps the full selection from
 bottom to top (before AO and profile shaping).
+
+### Projection modes (v0.2.0)
+
+**Default: Bounds = Selection; Projection = Top Down (+Z).** The selected
+faces are normalized to their own height range (with optional normal lighting).
+Projection is evaluated when you click a material button; switching modes alone
+never modifies UVs.
+
+- **Top Down (+Z)**: Original world-space Z height and normal lighting. Use for
+  environments, floating assets, stonework and most props.
+- **Screen (View)**: V follows projected screen Y from the *currently active
+  3D viewport*, including perspective. Surface-facing shading uses the view
+  direction. Rotate the view to your desired angle and apply; screen projection
+  cannot be calculated without a 3D viewport. UVs are baked, not dynamic.
+- **Topology Flow**: Finds open ends of the selected connected surface and
+  measures shortest distances **along mesh edges**, making the gradient travel
+  around bent sleeves, hoses, pipes, and curved strips. With two open loops,
+  the lower one along their dominant axis is the start. With one opening, that
+  boundary is the start. If there are no useful openings, the tool falls back
+  to the lowest end along the mesh's longest axis. Use **Flip Y** to reverse
+  the flow after applying. Each disconnected selected island is processed
+  independently in this mode, even with Selection bounds.
+
+The projection is still UV-based and uses your chosen material profile. Topology
+Flow is a geodesic edge-distance *approximation*, not a full seam-aware UV
+unwrapper, and complicated sleeve branches can require separate face selections.
 
 All profiles use standard UV coordinates on the **GradientUV** layer. Existing
 UV maps remain intact; the first application copies the prior active UV layer
@@ -86,8 +113,10 @@ present, otherwise the active UV map.
 | Darken 1% (−.01 V) | Decrease 1% (99% about selected mean) |
 | Darken 10% (−.10 V) | Decrease 10% (90% about selected mean) |
 
-Flip Y (1 − V) and Flatten Y (selected mean) each occupy a full-width row below
-the Tone and Contrast controls. Values are clamped to [0,1]. The band picker
+Flip Y (1 − V) occupies a full-width row below the Tone and Contrast
+controls. **Flatten Y was removed from the panel** because Solid Shaded already
+provides a one-click uniform tone; the legacy `FLAT` operator is still available
+for scripts that need to preserve the existing Y average. Values are clamped to [0,1]. The band picker
 changes U only on already-mapped faces. Normalize Y (Advanced) remaps selected
 min/max V to 0/1 unless already flat. Brightness is relative to the full texture
 height, not a percentage of the current V. Contrast scales deviations from
@@ -134,9 +163,16 @@ Open the companion demo .blend with the add-on enabled. Seven columns show the
 profiles, two floating pieces share a mesh but have independent island gradients,
 and a subdivided floor/wall corner shows baked AO. The generated texture is packed.
 
-Headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
+Previous v0.1.1 headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
 PNG export/import, selected face isolation, all seven profiles, index, tone and contrast
 operations, selection/island bounds and repeatable scene AO. Rendered the demo using Cycles for a visual check. Other
 Blender versions are not certified.
 
 Created by [Aisjam](https://aisjam.com.au/).
+
+### v0.2.0 verification
+
+- Portable projection-math tests run without Blender: bent sleeve flow, planar
+  quad fallback and screen projection in clip space.
+- Blender regression tests have been extended for the preset and Topology Flow.
+- Blender 4.3+ interactive GUI runtime testing for v0.2.0 is still pending.
