@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.2.0
+# Gradient Mapper — v0.3.0
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -93,6 +93,13 @@ never modifies UVs.
   to the lowest end along the mesh's longest axis. Use **Flip Y** to reverse
   the flow after applying. Each disconnected selected island is processed
   independently in this mode, even with Selection bounds.
+- **World X / World Y**: Project along an alternative world axis, useful for
+  side-facing walls, pillars, mechanical components and directional shading.
+- **Object Local Z**: Use the object's own up axis; ideal for rotating identical
+  assets while retaining their local gradient orientation.
+- **Radial (XY)**: Gradient by distance from the selected surface's world-XY
+  centre. Useful for circular patches, concentric details and rounded forms.
+  This is radial distance, **not** cylindrical angle mapping.
 
 The projection is still UV-based and uses your chosen material profile. Topology
 Flow is a geodesic edge-distance *approximation*, not a full seam-aware UV
@@ -106,21 +113,64 @@ present, otherwise the active UV map.
 
 ## UV Adjustments
 
-| Tone (left) | Contrast (right) |
+| Brightness (left) | Contrast (right) |
 |---|---|
 | Lighten 10% (+.10 V) | Increase 10% (110% about selected mean) |
 | Lighten 1% (+.01 V) | Increase 1% (101% about selected mean) |
 | Darken 1% (−.01 V) | Decrease 1% (99% about selected mean) |
 | Darken 10% (−.10 V) | Decrease 10% (90% about selected mean) |
 
-Flip Y (1 − V) occupies a full-width row below the Tone and Contrast
+Flip Y (1 − V) occupies a full-width row below the Brightness and Contrast
 controls. **Flatten Y was removed from the panel** because Solid Shaded already
 provides a one-click uniform tone; the legacy `FLAT` operator is still available
-for scripts that need to preserve the existing Y average. Values are clamped to [0,1]. The band picker
+for scripts that need to preserve the existing Y average. With **Clamp**, UV Y values stay within [0,1]; Repeat and Mirror deliberately retain out-of-range Y values. The band picker
 changes U only on already-mapped faces. Normalize Y (Advanced) remaps selected
 min/max V to 0/1 unless already flat. Brightness is relative to the full texture
 height, not a percentage of the current V. Contrast scales deviations from
 the selected mean, preserving that mean unless values are clipped.
+
+## Scroll adjustment shortcuts (v0.3.0)
+
+Press **Ctrl+Alt+W** in the 3D Viewport while editing selected mesh faces, or
+click **Scroll Adjust (Ctrl+Alt+W)** in the N-panel. The temporary modal tool
+captures wheel events only until you confirm or cancel:
+
+| Input (while tool active) | Action |
+|---|---|
+| Mouse wheel | Brightness ±10% per notch |
+| Shift + wheel | Brightness ±1% per notch |
+| Ctrl + wheel | Contrast ±10% per notch |
+| Ctrl + Shift + wheel | Contrast ±1% per notch |
+| Enter or left-click | Confirm |
+| Escape or right-click | Cancel and restore UV Y and AO bookkeeping |
+
+Scrolling up brightens/increases contrast; down darkens/decreases contrast.
+**Outside this temporary mode**, wheel zoom works normally. The keyboard
+shortcut can be remapped in Blender's Keymap preferences (add-on keymap, Mesh).
+
+## Vertical UV boundary mode (v0.3.0)
+
+Below the adjustments, **UV Y Boundary** offers:
+
+- **Clamp** (default): Y edits stay in 0–1; the material's image node extends
+  the edge colour when out of bounds.
+- **Repeat**: Y may extend beyond 0–1 in either direction and the single atlas
+  repeats vertically. You can keep brightening or expanding contrast instead
+  of running into a clamp. U remains at the chosen band's centre.
+- **Mirror**: Y may extend beyond 0–1, but the next cycle reads the gradient
+  backwards; useful for mirrored metal highlights without a hard colour jump.
+
+The image texture extension is kept in sync for the atlas's generated shared
+material, including when switching modes on an already-assigned map. Since
+Blender's repeat texture setting repeats **both** axes, it's important to keep
+U inside the chosen band; Gradient Mapper does this automatically, but manual
+U edits crossing atlas edges can sample other bands. **Repeat** may produce a
+visible seam if the gradient is bright at one edge and dark at the other;
+**Mirror** avoids an abrupt end-to-start jump for continuous ramps. This is
+not a physically-based wrap shader: it's standard texture address mode.
+
+Changing Clamp/Repeat/Mirror does not destructively rewrite existing UVs.
+Subsequent brightness/contrast edits use the currently chosen boundary rule.
 
 ## Ambient Occlusion
 
@@ -176,3 +226,13 @@ Created by [Aisjam](https://aisjam.com.au/).
   quad fallback and screen projection in clip space.
 - Blender regression tests have been extended for the preset and Topology Flow.
 - Blender 4.3+ interactive GUI runtime testing for v0.2.0 is still pending.
+
+### v0.3.0 verification
+
+- Pure Python UV transformation tests cover 1%/10% brightness and contrast,
+  unbounded repeat/mirror coordinates, flip and normalize.
+- Blender regression tests include vertical texture extension synchronisation,
+  wrapped UV offsets, and new axis/radial projections, but must still be run
+  inside Blender before marking 0.3.0 as Blender-verified.
+- The Scroll Adjust modal operator and Ctrl+Alt+W keymap require an interactive
+  Blender viewport test; this environment does not have Blender installed.
