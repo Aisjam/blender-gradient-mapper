@@ -66,8 +66,16 @@ assert uv
 assert all(abs(l[uv].uv.x-.625)<1e-6 for l in f.loops)
 assert [tuple(l[old_uv].uv) for l in other.loops]==before
 assert [tuple(l[uv].uv) for l in other.loops]==before
-assert other.material_index==0
-assert f.material_index!=0
+assert f.material_index == 0
+assert obj.data.materials[0].get('gm_material')
+assert other.material_index != 0
+assert obj.data.materials[other.material_index] is None
+# A direct assign works on an already-mapped face without changing its UVs.
+original_uvs=[tuple(l[uv].uv) for l in f.loops]
+assert bpy.ops.gm.assign_material_selected()=={'FINISHED'}
+assert f.material_index == 0
+assert [tuple(l[uv].uv) for l in f.loops] == original_uvs
+assert len([m for m in obj.data.materials if m and m.get('gm_material')])==1
 def ys():return [l[uv].uv.y for l in f.loops]
 def close(a,b):return all(abs(x-y)<1e-5 for x,y in zip(a,b))
 a=ys()
@@ -129,6 +137,14 @@ assert s.custom_curve_tree is not None
 assert bpy.ops.gm.apply_material(profile='Solid Shaded')=={'FINISHED'}
 assert close(ys(),[s.solid_value]*len(ys()))
 assert len([m for m in bpy.data.materials if m.get('gm_material')])==1
+# Direct assignment on a previously unmapped face initializes a solid UV sample.
+f.select_set(False)
+other.select_set(True)
+assert bpy.ops.gm.assign_material_selected()=={'FINISHED'}
+assert other.material_index == 0
+assert all(abs(l[uv].uv.x-.875)<1e-6 and abs(l[uv].uv.y-s.solid_value)<1e-6 for l in other.loops)
+other.select_set(False)
+f.select_set(True)
 # actual occlusion: scene cover just above an upward facing square
 bpy.ops.object.mode_set(mode='OBJECT')
 bpy.ops.object.select_all(action='DESELECT')
