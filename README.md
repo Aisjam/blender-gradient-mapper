@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.0
+# Gradient Mapper — v0.5.1
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -57,9 +57,32 @@ verified.
   the .blend to another computer.
 - The shared material is unlit (emission), with linear filtering and extend
   addressing. One material is created per image, not per band/profile. Applying
-  a profile assigns it only to selected faces; existing slots are preserved.
+  a profile assigns it only to selected faces; other materials are retained
+  and their face assignments are remapped when slot order changes.
   Set your game material to unlit if you want the baked appearance without
   additional lighting.
+
+
+## Assign Material to Selected (v0.5.1)
+
+In Edit Mode, select mesh faces, then click **Apply Material → Assign Material to Selected**.
+This assigns the gradient atlas material to those faces using **Blender material slot 1
+(internal index 0)** without regenerating already-mapped UVs or AO. If the selected
+faces were not mapped, their GradientUV coordinates are initialised to the current
+index and the solid midtone (Y = Solid Y), ready for subsequent profile baking.
+
+The previous add-on could create a blank first slot and append the gradient material
+to the second. This is fixed: applying a material profile also places the shared
+material into the first slot. If another material is already in the first slot,
+slot contents and all face material indices are swapped so **unselected faces
+retain their previous material**. Where an object initially has no material
+slots and only some faces are selected, an additional empty fallback slot is
+used to keep the remaining faces visually unchanged. The selected faces always
+use slot index 0.
+
+The button can also repair meshes textured with earlier versions, moving an
+existing gradient material from slot 2 or later to the first slot without
+creating a duplicate material.
 
 ## Apply Material
 
@@ -155,7 +178,7 @@ layer is set active and render-active for export. UV tools use GradientUV when
 present, otherwise the active UV map.
 
 
-### X Scale (v0.5.0)
+### X Scale (v0.5.1)
 
 The **fourth dropdown** in Projection is **X Scale**, directly below **UV**.
 It controls horizontal UV positions; the projection and material-profile
@@ -178,7 +201,7 @@ The add-on stores each corner's local X value separately, allowing later index
 changes without flattening its U spread. X Scale takes effect when a material
 button is clicked; setting the dropdown alone does not reproject existing UVs.
 
-### UV wrapping (v0.5.0 panel placement)
+### UV wrapping (v0.5.1 panel placement)
 
 The dropdown below Projection Type is simply **UV**, with Clamp, Repeat and
 Mirror choices. It was formerly called UV Y Boundary in the UV Adjustments
@@ -221,7 +244,7 @@ Scrolling up brightens/increases contrast; down darkens/decreases contrast.
 **Outside this temporary mode**, wheel zoom works normally. The keyboard
 shortcut can be remapped in Blender's Keymap preferences (add-on keymap, Mesh).
 
-## UV Boundary mode (v0.3.0, relocated in v0.5.0)
+## UV Boundary mode (v0.3.0, relocated in v0.5.1)
 
 The **UV** dropdown in Projection offers:
 
@@ -293,7 +316,7 @@ relative to the previous offset; reapply the material if you want to reset it.
 
 The older v0.1.0 companion demo .blend shows the original seven profiles,
 two independent floating-island gradients, and a floor/wall AO corner. That
-scene was **not rebuilt** with the new v0.4.0–v0.5.0 glossy/metallic profiles. The generated texture is packed.
+scene was **not rebuilt** with the new v0.4.0–v0.5.1 glossy/metallic profiles. The generated texture is packed.
 
 Previous v0.1.1 headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
 PNG export/import, selected face isolation, all seven profiles, index, tone and contrast
@@ -328,7 +351,7 @@ Created by [Aisjam](https://aisjam.com.au/).
   mapped-curve evaluation and reapplication, but have **not yet** been run in
   Blender in this environment. N-panel curve editing requires GUI verification.
 
-### v0.5.0 verification
+### v0.5.1 verification
 
 - Python syntax checks pass for the add-on and Blender regression test file.
 - Portable tests pass for **all seven** square generator sizes, 4-band colours,
