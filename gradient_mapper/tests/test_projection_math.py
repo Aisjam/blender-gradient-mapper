@@ -110,3 +110,31 @@ assert abs(adjust('FLIP',2.25,.5,0.,2.25,'REPEAT') - (-1.25)) < 1e-8
 assert abs(adjust('NORMALIZE',.7,.5,.2,.9,'CLAMP')-(.5/.7)) < 1e-8
 assert abs(adjust('UP1',-4.,0.,-4.,1.,'MIRROR') - (-3.99)) < 1e-8
 print('UV boundary and adjustment tests passed')
+
+# v0.4.0: old reflection algorithms preserved under new labels, while
+# Metallic and Glossy use compact, high-contrast parabolic highlights.
+profile_nodes = [n for n in ast.parse(SOURCE.read_text()).body
+                 if isinstance(n,ast.FunctionDef) and n.name in {'parabolic_peak','profile_value'}]
+ns={'math':math,'clamp':lambda x:max(0.0,min(1.0,x))}
+exec(compile(ast.Module(body=profile_nodes,type_ignores=[]),str(SOURCE),'exec'),ns)
+profile=ns['profile_value']; peak=ns['parabolic_peak']
+assert peak(.7,.7,.2) == 1.0
+assert peak(.2,.7,.2) == 0.0
+assert abs(peak(.8,.7,.2)-.75)<1e-8
+assert profile('Metallic',.28,1,1)>.95
+assert profile('Metallic',.53,1,1)<.1
+assert profile('Metallic',.79,1,1)>.95
+assert profile('Glossy',.7,1,1)>.9
+assert profile('Glossy',.4,1,1)<.2
+for height in [0,.125,.5,.75,1]:
+    lit=1.
+    old_metal=.07+.88*(1-abs((height*2*1.5+.12)%2-1))*(.72+.28*lit)
+    old_gloss=min(1.,max(0.,.18+.27*height+.55*math.exp(-((height-.68)/.105)**2)))
+    assert abs(profile('Folded Metal',height,1,1)-old_metal)<1e-8
+    assert abs(profile('Soft Highlight',height,1,1)-old_gloss)<1e-8
+class FakeCurveMapping:
+    curves=[object()]
+    def evaluate(self,curve,x): return 1.-x*x
+assert abs(profile('Custom',.5,1,1,custom_mapping=FakeCurveMapping())-.75)<1e-8
+assert abs(profile('Custom',.5,1,1)-.5)<1e-8
+print('Quadratic reflections and custom response tests passed')
