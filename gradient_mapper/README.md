@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.4.0
+# Gradient Mapper — v0.5.0
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -23,8 +23,12 @@ verified.
 ## Gradient map
 
 - **4-Colour Preset** creates a fresh atlas ordered **Mid Grey / Blue / Red / Yellow**; each band has a shadow, midtone, and highlight ramp. Colours are based on the user's reference palette, and are not flat horizontal stripes. The midtone sits at V=0.5.
-- Generate Map makes a packed single image with four editable bands by default.
-  Default height 128 px; each band is 8 px wide (actual image 32 × 128).
+- **Generate Map now makes a square texture.** Gradient Size is a dropdown
+  with **8, 16, 32, 64, 128, 256, 512**. The selected size controls **both
+  width and height** (default **128 × 128 px**); a four-band default has four
+  32-pixel-wide strips. A chosen band count cannot exceed the image width.
+  The bands are parts of **one** image, not separate textures. Any remainder
+  columns for nondivisible band counts are distributed automatically.
 - Load Map imports an existing single image; you can also select a Blender
   image datablock in the panel.
 - Name maps with a suffix such as `Stone_128x8.png`: **128 is gradient height;
@@ -32,11 +36,18 @@ verified.
   width. The loader reads the suffix; otherwise enter the number manually.
 - The index is zero-based, clamped to the band count. U = (index + 0.5) / bands.
   For four bands, the positions are .125, .375, .625 and .875.
-- Click the numbered buttons directly below the map to choose a band. The
-  selected button is highlighted. In Edit Mode, this also recolors selected
-  previously mapped faces immediately, preserving V and AO. Unmapped faces
-  retain their original UVs until a material is applied. Large atlases use
-  pages of eight buttons; the page arrows do not change color or UVs.
+- The single atlas is displayed as **band swatches**, with each cell's image
+  area stretched into a thumbnail immediately **above its own index button**.
+  This avoids the old centred, undersized preview that didn't align with the
+  index buttons. Each thumbnail samples the corresponding portion of the same
+  image; they are transient UI icons, not separate textures/materials.
+- Click a numbered button to choose that band. The selected button is
+  highlighted. In Edit Mode it recolours already-mapped faces without changing
+  their Y shading/AO. **X Scale = Index** preserves the horizontal layout
+  inside the target band; **Zero** pins to the target centre; **One** intentionally
+  covers the whole atlas and therefore is unaffected by band changes.
+  Unmapped faces are left alone. Atlases with more than eight bands page eight
+  swatches/buttons at a time.
 - V=0 is dark and V=1 is light. The generated atlas follows this convention.
 - Edit Gradient Colors: set shadow, midtone and highlight for the current band,
   then Update Generated Map. This updates the shared image when dimensions
@@ -103,9 +114,10 @@ with no height range falls back to normal lighting. Height influence (Advanced)
 controls height vs normal lighting; 100% height maps the full selection from
 bottom to top (before AO and profile shaping).
 
-### Projection modes (v0.2.0)
+### Projection modes and X Scale
 
-**Default: Bounds = Selection; Projection = Top Down (+Z).** The selected
+**Defaults: Bounds = Selection; Projection = Top Down (+Z); UV = Clamp;
+X Scale = Zero.** The selected
 faces are normalized to their own height range (with optional normal lighting).
 Projection is evaluated when you click a material button; switching modes alone
 never modifies UVs.
@@ -141,6 +153,36 @@ UV maps remain intact; the first application copies the prior active UV layer
 into the new one so unselected faces retain their coordinates. The dedicated
 layer is set active and render-active for export. UV tools use GradientUV when
 present, otherwise the active UV map.
+
+
+### X Scale (v0.5.0)
+
+The **fourth dropdown** in Projection is **X Scale**, directly below **UV**.
+It controls horizontal UV positions; the projection and material-profile
+algorithms still control vertical UV positions:
+
+- **Zero** (default): U is flat at the chosen band centre; the original behaviour.
+- **Index**: normalize the selected region's lateral geometry coordinate to the
+  **interior of the chosen band** (leaving approximately half a texel of margin
+  at each band edge to prevent texture bleeding). This allows different vertices
+  to address different positions across *one gradient cell*.
+- **One**: normalize the lateral coordinate across the **entire 0–1 U range**
+  of the full atlas, keeping it inside the outermost texels. Use this for
+  full-width UV placement; the index doesn't limit or recolour this mapping.
+
+For Top Down and radial/topology projections the lateral coordinate is world X;
+World X projection uses world Y; Object Local Z uses local X; and Screen
+projection uses viewport X. Each uses the chosen selection bounds. A degenerate
+axis with no variation places all U values at the midpoint (no divide-by-zero).
+The add-on stores each corner's local X value separately, allowing later index
+changes without flattening its U spread. X Scale takes effect when a material
+button is clicked; setting the dropdown alone does not reproject existing UVs.
+
+### UV wrapping (v0.5.0 panel placement)
+
+The dropdown below Projection Type is simply **UV**, with Clamp, Repeat and
+Mirror choices. It was formerly called UV Y Boundary in the UV Adjustments
+section. See the UV Boundary description below for repeat/mirror details.
 
 ## UV Adjustments
 
@@ -179,15 +221,16 @@ Scrolling up brightens/increases contrast; down darkens/decreases contrast.
 **Outside this temporary mode**, wheel zoom works normally. The keyboard
 shortcut can be remapped in Blender's Keymap preferences (add-on keymap, Mesh).
 
-## Vertical UV boundary mode (v0.3.0)
+## UV Boundary mode (v0.3.0, relocated in v0.5.0)
 
-Below the adjustments, **UV Y Boundary** offers:
+The **UV** dropdown in Projection offers:
 
 - **Clamp** (default): Y edits stay in 0–1; the material's image node extends
   the edge colour when out of bounds.
 - **Repeat**: Y may extend beyond 0–1 in either direction and the single atlas
   repeats vertically. You can keep brightening or expanding contrast instead
-  of running into a clamp. U remains at the chosen band's centre.
+  of running into a clamp. X Scale = Zero keeps U at the band's centre, while
+  Index keeps U strictly within the chosen band.
 - **Mirror**: Y may extend beyond 0–1, but the next cycle reads the gradient
   backwards; useful for mirrored metal highlights without a hard colour jump.
 
@@ -204,6 +247,12 @@ Changing Clamp/Repeat/Mirror does not destructively rewrite existing UVs.
 Subsequent brightness/contrast edits use the currently chosen boundary rule.
 
 ## Ambient Occlusion
+
+**AO is disabled by default.** A checkbox labeled **Ambient Occlusion** is
+shown at the same panel level as **Advanced Settings**. Checking it both enables
+AO and expands its raycast settings; unchecking it hides the settings and skips
+AO for newly applied materials. Recalculate AO can be used while enabled to
+rebake selected faces without stacking previous AO offsets.
 
 Uses deterministic cosine-weighted BVH hemisphere raycasts in world space.
 Default strength .35, radius .25 Blender units, 32 samples, normal bias .0001,
@@ -244,7 +293,7 @@ relative to the previous offset; reapply the material if you want to reset it.
 
 The older v0.1.0 companion demo .blend shows the original seven profiles,
 two independent floating-island gradients, and a floor/wall AO corner. That
-scene was **not rebuilt** with the new v0.4.0 glossy/metallic profiles. The generated texture is packed.
+scene was **not rebuilt** with the new v0.4.0–v0.5.0 glossy/metallic profiles. The generated texture is packed.
 
 Previous v0.1.1 headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
 PNG export/import, selected face isolation, all seven profiles, index, tone and contrast
@@ -278,3 +327,16 @@ Created by [Aisjam](https://aisjam.com.au/).
 - Blender regression tests have been extended for the Custom curve node, reset,
   mapped-curve evaluation and reapplication, but have **not yet** been run in
   Blender in this environment. N-panel curve editing requires GUI verification.
+
+### v0.5.0 verification
+
+- Python syntax checks pass for the add-on and Blender regression test file.
+- Portable tests pass for **all seven** square generator sizes, 4-band colours,
+  non-divisible band counts, Index vs Zero vs One U mapping, half-texel band
+  margins and selected-band changes preserving local X spread.
+- The Blender regression test suite now includes the new square atlas, size
+  dropdown, new AO default, and per-selection X Scale behaviour. Blender is
+  **not available in this runtime**, so these Blender-specific tests and the
+  actual per-band UI swatch alignment still require in-application verification.
+- The previous add-on and UV maps remain compatible; reapplying a material in
+  the new mode creates the additional metadata needed for U-spread preservation.
