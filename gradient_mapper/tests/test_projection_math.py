@@ -138,3 +138,52 @@ class FakeCurveMapping:
 assert abs(profile('Custom',.5,1,1,custom_mapping=FakeCurveMapping())-.75)<1e-8
 assert abs(profile('Custom',.5,1,1)-.5)<1e-8
 print('Quadratic reflections and custom response tests passed')
+
+# v0.5.0: band-local U spread, full-atlas U spread, and index reassignments.
+helpers = [n for n in ast.parse(SOURCE.read_text()).body if isinstance(n,ast.FunctionDef)
+           and n.name in {'band_u','full_u','remap_band_u'}]
+namespace={'clamp':lambda x:max(0.,min(1.,x)),
+           'X_MODES':{'ZERO':0,'INDEX':1,'ONE':2}}
+exec(compile(ast.Module(body=helpers,type_ignores=[]),str(SOURCE),'exec'), namespace)
+band_u=namespace['band_u']; full_u=namespace['full_u']; remap=namespace['remap_band_u']
+assert abs(band_u(2,4,.5,128)-.625)<1e-12
+assert .50 < band_u(2,4,0.,128) < band_u(2,4,1.,128) < .75
+assert full_u(0.,128)>0. and full_u(1.,128)<1.
+assert abs(full_u(.5,128)-.5)<1e-12
+for t in [0.,.1,.5,.9,1.]:
+    first=band_u(1,4,t,128)
+    moved=remap(first,t,2,4,128,1)
+    assert abs(moved-first-.25)<1e-12,(first,moved)
+assert remap(.612,.9,2,4,128,2)==.612  # One is full atlas, so index has no effect.
+assert abs(remap(.612,.9,2,4,128,0)-.625)<1e-12
+print('X Scale and index-preservation tests passed')
+
+# v0.5.0: square generator, including band counts that do not divide width.
+from array import array
+from types import SimpleNamespace
+nodes=[n for n in ast.parse(SOURCE.read_text()).body if isinstance(n,ast.FunctionDef) and n.name=='create_pixels']
+ns={'array':array,'ensure_colors':lambda s:None}
+exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),ns)
+colors=[SimpleNamespace(shadow=(i/8.,0.,0.),mid=(i/8.,0.,0.),highlight=(i/8.,0.,0.))
+        for i in range(4)]
+for resolution in [8,16,32,64,128,256,512]:
+    settings=SimpleNamespace(resolution=str(resolution),bands=4,colors=colors)
+    w,h,pixels=ns['create_pixels'](settings)
+    assert (w,h)==(resolution,resolution)
+    assert len(pixels)==resolution*resolution*4
+    for i in range(4):
+        x=((i*resolution)//4)+(resolution//8)
+        pixel=(h//2*w+x)*4
+        assert abs(pixels[pixel]-i/8)<1e-7,(resolution,i)
+try:
+    ns['create_pixels'](SimpleNamespace(resolution='8',bands=9,colors=colors))
+    raise AssertionError('Expected too-many-bands validation')
+except ValueError:
+    pass
+# Odd bands are still assigned to integral columns consistently.
+odd_colors=colors[:3]
+w,h,pixels=ns['create_pixels'](SimpleNamespace(resolution='128',bands=3,colors=odd_colors))
+for x in range(128):
+    pixel=(h//2*w+x)*4
+    assert abs(pixels[pixel]-((x*3)//128)/8)<1e-7,(x,pixels[pixel])
+print('Square atlas size and band-pixel tests passed')
