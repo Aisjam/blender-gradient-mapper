@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.3.0
+# Gradient Mapper — v0.4.0
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -58,11 +58,42 @@ Click any button to write U and V for selected faces immediately.
 |---|---|
 | Diffuse | Selection-relative height blended with world +Z normal lighting |
 | Matte | Reduced contrast |
-| Metallic | Folded Y sampling, simulated reflections; adjustable folds and phase |
-| Glossy | Concentrated bright band |
-| Brushed | Repeated narrow highlights |
-| Toon | Quantised tonal values at mesh corners |
+| Metallic | **New**: two strong quadratic (parabolic) reflection peaks, with a dark break between them |
+| Glossy | **New**: a narrow quadratic highlight over a much darker base |
+| Brushed | Repeated narrow highlights (unchanged) |
+| Toon | Quantised tonal values at mesh corners (unchanged) |
+| Folded Metal | **Former Metallic**: the original triangle/folded Y algorithm, with adjustable folds and phase |
+| Soft Highlight | **Former Glossy**: the original Gaussian specular band |
 | Solid Shaded | Uniform V (default .50); ignores AO |
+| Custom | User-adjustable response curve evaluated at projected height/normal values and baked into V |
+
+### Custom response curve (v0.4.0)
+
+Select faces, click the **Custom** button immediately below **Solid Shaded**, then
+open **Custom Response Curve** beneath it. The add-on creates a native Blender
+**Curve Mapping** widget where you can add/drag points, create S-curves, multiple
+highlights, reversals and sharp transitions. The horizontal axis is the computed
+projection/lighting intensity (0–1); vertical axis is the UV Y value used to
+sample the selected gradient band.
+
+- Click **Custom** once to create the scene's editable curve (it starts as a
+  gentle S-shape) and shade the selected faces.
+- Adjust the curve's control points in the N-panel.
+- **Click Custom again to rebake** the changed profile to selected faces.
+  The curve is not a live shader; existing UVs don't update until reapplied.
+- **Reset Curve to Linear** restores a straight diagonal ramp. Reapply Custom
+  afterward to update UVs.
+- The curve is stored with the Blender scene in an internal node group. It is
+  independent of the exported material, so exported assets still use one
+  gradient image, one material and standard UV coordinates.
+- Curve outputs may go outside 0–1 when Repeat or Mirror UV boundaries are
+  enabled. Clamp limits the final UV to 0–1.
+- Each click of Custom uses the current Selection / Connected Islands / Object
+  bounds, projection direction, chosen colour index and ambient occlusion.
+
+This is a **material-response curve** using Blender's built-in CurveMapping
+editor. It is similar to editing an animation F-curve, but does *not* animate
+anything or require keyframes.
 
 Projection uses world coordinates, including non-applied object transforms.
 Selection bounds are measured per selected object, regardless of its position
@@ -194,8 +225,10 @@ relative to the previous offset; reapply the material if you want to reset it.
 - UV Y is linearly interpolated across triangles. Dense enough geometry is
   required for narrow highlights, repeated metallic folds, hard toon bands
   and small contact shadows. No topology is changed automatically.
-- A metallic/glossy profile may show no internal highlight on a single quad;
-  add mesh rings or subdivide deliberately before applying the profile.
+- The sharp new quadratic Metallic/Glossy highlights may be absent on a
+  single quad: add mesh rings or subdivide deliberately before applying.
+- Custom Curve edits are only applied when you click Custom again. In particular,
+  they are not real-time view-dependent specular effects.
 - Scene AO can be expensive for many meshes or samples; start with self AO.
   Hidden edit faces are excluded from the raycast mesh. Edit-mode modifier
   output and custom split normals are not evaluated.
@@ -209,9 +242,9 @@ relative to the previous offset; reapply the material if you want to reset it.
 
 ## Demo and testing
 
-Open the companion demo .blend with the add-on enabled. Seven columns show the
-profiles, two floating pieces share a mesh but have independent island gradients,
-and a subdivided floor/wall corner shows baked AO. The generated texture is packed.
+The older v0.1.0 companion demo .blend shows the original seven profiles,
+two independent floating-island gradients, and a floor/wall AO corner. That
+scene was **not rebuilt** with the new v0.4.0 glossy/metallic profiles. The generated texture is packed.
 
 Previous v0.1.1 headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
 PNG export/import, selected face isolation, all seven profiles, index, tone and contrast
@@ -236,3 +269,12 @@ Created by [Aisjam](https://aisjam.com.au/).
   inside Blender before marking 0.3.0 as Blender-verified.
 - The Scroll Adjust modal operator and Ctrl+Alt+W keymap require an interactive
   Blender viewport test; this environment does not have Blender installed.
+
+### v0.4.0 verification
+
+- Pure-Python regression tests cover the new quadratic highlights and preserve
+  the exact former Metallic/Glossy mathematical behaviours under their new
+  names: Folded Metal and Soft Highlight.
+- Blender regression tests have been extended for the Custom curve node, reset,
+  mapped-curve evaluation and reapplication, but have **not yet** been run in
+  Blender in this environment. N-panel curve editing requires GUI verification.
