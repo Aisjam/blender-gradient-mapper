@@ -1,0 +1,94 @@
+"""Standalone tests for the projection algorithms (no Blender installation needed).
+
+Extracts the pure functions to test their geometric behaviour using small mesh
+mocks; the full Blender operator tests live in test_blender.py.
+"""
+import ast
+import heapq
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+SOURCE = Path(__file__).resolve().parents[1] / '__init__.py'
+tree = ast.parse(SOURCE.read_text())
+function_names = {'clamp', 'projected_screen_y', 'topology_flow_values'}
+functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in function_names]
+
+class Vec:
+    def __init__(self, x, y, z): self.x, self.y, self.z = x, y, z
+    def __getitem__(self, idx): return (self.x, self.y, self.z)[idx]
+    def __add__(self, v): return Vec(self.x+v.x, self.y+v.y, self.z+v.z)
+    def __sub__(self, v): return Vec(self.x-v.x, self.y-v.y, self.z-v.z)
+    def __truediv__(self, x): return Vec(self.x/x, self.y/x, self.z/x)
+    @property
+    def length(self): return math.sqrt(self.x**2+self.y**2+self.z**2)
+    def to_4d(self): return SimpleNamespace(x=self.x, y=self.y, z=self.z, w=1)
+
+class Identity:
+    def __matmul__(self, v): return v
+
+class Vertex:
+    def __init__(self, co): self.co=co
+
+class Edge:
+    def __init__(self, a, b): self.verts=(a,b); self.link_faces=[]
+
+class Face:
+    def __init__(self, verts, edges): self.verts=verts; self.edges=edges
+
+def mesh(vertices, polygons):
+    verts=[Vertex(Vec(*p)) for p in vertices]
+    edges_by_key={}
+    faces=[]
+    for poly in polygons:
+        edges=[]
+        for i, vertex_index in enumerate(poly):
+            nxt=poly[(i+1)%len(poly)]
+            key=tuple(sorted((vertex_index,nxt)))
+            if key not in edges_by_key:
+                edges_by_key[key]=Edge(verts[vertex_index],verts[nxt])
+            edges.append(edges_by_key[key])
+        face=Face([verts[i] for i in poly],edges)
+        for e in edges: e.link_faces.append(face)
+        faces.append(face)
+    return verts,faces
+
+namespace={'heapq':heapq,'math':math,'Vector':lambda v:Vec(*v)}
+exec(compile(ast.Module(body=functions,type_ignores=[]),str(SOURCE),'exec'), namespace)
+flow=namespace['topology_flow_values']
+screen=namespace['projected_screen_y']
+obj=SimpleNamespace(matrix_world=Identity())
+
+# Bent rectangular tube with four cross-section loops. Topology distance
+# should increase around the bend even if absolute height is nonmonotonic.
+centers=[(0.,0.,0.),(1.,0.,.25),(1.6,0.,.95),(1.7,1.,.4)]
+vertices=[]
+for x,y,z in centers:
+    for dy,dz in [(-.2,-.2),(.2,-.2),(.2,.2),(-.2,.2)]:
+        vertices.append((x,y+dy,z+dz))
+polygons=[]
+for ring in range(3):
+    for j in range(4):
+        a=ring*4+j; b=ring*4+(j+1)%4
+        c=(ring+1)*4+(j+1)%4; d=(ring+1)*4+j
+        polygons.append((a,b,c,d))
+verts,faces=mesh(vertices,polygons)
+out=flow(faces,obj)
+means=[sum(out[verts[ring*4+j]] for j in range(4))/4 for ring in range(4)]
+assert means[0] < .001, means
+assert means[0] < means[1] < means[2] < means[3], means
+assert means[-1] > .8, means
+
+# A selected flat quad has one boundary loop, but must NOT collapse to flat.
+verts,faces=mesh([(0,0,0),(2,0,0),(2,1,0),(0,1,0)],[(0,1,2,3)])
+out=flow(faces,obj)
+assert len(set(round(x,4) for x in out.values())) >= 2, out
+
+# Screen projection uses the view matrix's clip-space Y, with W division.
+view=SimpleNamespace(perspective_matrix=Identity(),view_matrix=Identity())
+assert screen(view,Vec(4.,7.,2.)) == 7.
+class Perspective:
+    def __matmul__(self,v): return SimpleNamespace(y=v.y,w=2.)
+view.perspective_matrix=Perspective()
+assert screen(view,Vec(4.,7.,2.)) == 3.5
+print('Projection math tests passed')
