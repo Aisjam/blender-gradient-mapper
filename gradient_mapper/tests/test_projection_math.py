@@ -92,3 +92,21 @@ class Perspective:
 view.perspective_matrix=Perspective()
 assert screen(view,Vec(4.,7.,2.)) == 3.5
 print('Projection math tests passed')
+
+# Pure brightness/contrast transformations and UV boundary behaviour.
+tree = ast.parse(SOURCE.read_text())
+helper_names = {'bounded_uv_y', 'adjusted_value'}
+helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in helper_names]
+helper_ns={'clamp':lambda n:max(0.,min(1.,n))}
+exec(compile(ast.Module(body=helpers,type_ignores=[]),str(SOURCE),'exec'), helper_ns)
+adjust=helper_ns['adjusted_value']
+assert adjust('UP10',.95,.5,.1,.95,'CLAMP') == 1.
+assert abs(adjust('UP10',.95,.5,.1,.95,'REPEAT')-1.05) < 1e-8
+assert abs(adjust('DOWN10',.05,.5,.05,.9,'REPEAT')-(-.05)) < 1e-8
+assert abs(adjust('CONTRAST_UP10',1.2,1.0,0.,1.2,'REPEAT') - 1.22) < 1e-8
+assert abs(adjust('CONTRAST_UP1',.8,.5,0.,1.,'REPEAT') - .803) < 1e-8
+assert abs(adjust('CONTRAST_DOWN10',.8,.5,0.,1.,'REPEAT') - .77) < 1e-8
+assert abs(adjust('FLIP',2.25,.5,0.,2.25,'REPEAT') - (-1.25)) < 1e-8
+assert abs(adjust('NORMALIZE',.7,.5,.2,.9,'CLAMP')-(.5/.7)) < 1e-8
+assert abs(adjust('UP1',-4.,0.,-4.,1.,'MIRROR') - (-3.99)) < 1e-8
+print('UV boundary and adjustment tests passed')
