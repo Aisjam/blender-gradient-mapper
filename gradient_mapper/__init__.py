@@ -1,12 +1,13 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 1, 1),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 2, 0),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
 }
 
 import math
+import heapq
 import re
 from array import array
 from pathlib import Path
@@ -25,10 +26,11 @@ DELTA = "_gm_ao_delta"
 MODE = "_gm_mode"
 PROFILES = ("Diffuse", "Matte", "Metallic", "Glossy", "Brushed", "Toon", "Solid Shaded")
 DEFAULTS = (
-    ((.025,.045,.075), (.23,.43,.65), (.80,.93,1)),
-    ((.075,.035,.012), (.65,.39,.12), (1,.90,.58)),
-    ((.025,.07,.045), (.27,.51,.19), (.79,.93,.58)),
-    ((.055,.025,.075), (.48,.22,.58), (.97,.76,.94)),
+    # A neutral grey plus blue, red, yellow; neutral/base colour is at V=0.5.
+    ((.19,.19,.19), (.53,.53,.53), (.91,.91,.91)),
+    ((.10,.14,.46), (.329,.392,1.0), (.76,.80,1.0)),
+    ((.36,.025,.03), (1.0,.094,.098), (1.0,.72,.72)),
+    ((.36,.25,.005), (1.0,.77,0.0), (1.0,.95,.66)),
 )
 TAU = 2 * math.pi
 
@@ -120,10 +122,15 @@ class GM_Settings(bpy.types.PropertyGroup):
         ('SELECTION','Selection','One range per selected object region'),
         ('ISLANDS','Connected Islands','Independent selected edge-connected regions'),
         ('OBJECT','Object','Use full object bounds')], default='SELECTION')
+    projection: EnumProperty(name="Projection", items=[
+        ('TOP_DOWN','Top Down (+Z)','Project selected geometry by world-space height and normals'),
+        ('SCREEN','Screen (View)','Map vertical gradient from the current 3D viewport projection'),
+        ('TOPO_FLOW','Topology Flow','Follow mesh edges from one open boundary to the other, useful on bent sleeves')
+    ], default='TOP_DOWN')
     height_mix: FloatProperty(name="Height influence", default=.75, min=0,max=1, subtype='FACTOR')
     repeats: FloatProperty(name="Metal folds", default=1.5,min=.5,max=6)
     phase: FloatProperty(name="Metal phase", default=.12,min=0,max=2)
-    solid_value: FloatProperty(name="Solid Y", default=.65, min=0,max=1, subtype='FACTOR')
+    solid_value: FloatProperty(name="Solid Y", default=.5, min=0,max=1, subtype='FACTOR')
     ao_enabled: BoolProperty(name="Apply AO", default=True)
     ao_strength: FloatProperty(name="Strength", default=.35,min=0,max=1, subtype='FACTOR')
     ao_distance: FloatProperty(name="Ray distance", default=.25,min=.00001, subtype='DISTANCE')
@@ -180,6 +187,21 @@ def generate_map(s, reuse=False):
     s.image = image
     update_preview(image)
     return image
+
+def generate_basic_preset(s):
+    """Create a single four-band atlas: mid grey, blue, red, yellow.
+
+    Each band varies vertically from shadow to highlight; the named colour is
+    its V=0.5 midtone. The source/reference image provides the accent hues.
+    """
+    s.bands = 4
+    s.band_page = 0
+    s.index = 0
+    s.map_name = 'Gradient_4Color'
+    ensure_colors(s)
+    for colour, defaults in zip(s.colors, DEFAULTS):
+        colour.shadow, colour.mid, colour.highlight = defaults
+    return generate_map(s)
 
 def shared_material(image):
     # Reuse only add-on-owned materials referencing this exact image.
@@ -238,6 +260,106 @@ def groups(faces, mode):
                         group.append(other)
                         stack.append(other)
         yield group
+
+def viewport_projection(context):
+    """Return active 3D viewport data even when invoked from the N-panel region."""
+    space = getattr(context, 'space_data', None)
+    if space is None or space.type != 'VIEW_3D' or space.region_3d is None:
+        raise ValueError("Screen projection requires a 3D Viewport. Open the N-panel in the view you want to project from.")
+    return space.region_3d
+
+def projected_screen_y(region_3d, position):
+    """Perspective-correct viewport Y (clip-space Y divided by W)."""
+    clip = region_3d.perspective_matrix @ position.to_4d()
+    if abs(clip.w) < 1e-8:
+        return (region_3d.view_matrix @ position.to_4d()).y
+    return clip.y / clip.w
+
+def topology_flow_values(region, obj):
+    """Normalised geodesic distance from one selected open boundary.
+
+    The distance travels ALONG mesh edges, not along an absolute X/Y/Z axis.
+    Two sleeve opening rings map to 0 and about 1 even when bent.
+    """
+    region_set = set(region)
+    verts = {v for f in region for v in f.verts}
+    edges = {e for f in region for e in f.edges if e.verts[0] in verts and e.verts[1] in verts}
+    if not verts:
+        return {}
+    positions = {v: obj.matrix_world @ v.co for v in verts}
+    adjacency = {v: [] for v in verts}
+    for e in edges:
+        a, b = e.verts
+        weight = (positions[a] - positions[b]).length
+        adjacency[a].append((b, weight))
+        adjacency[b].append((a, weight))
+
+    # A boundary edge has only one selected face attached. Find connected
+    # boundary loops, so the whole cuff gets V=0 rather than a single vertex.
+    boundary = [e for e in edges if sum(f in region_set for f in e.link_faces) == 1]
+    bound_adj = {}
+    for e in boundary:
+        a, b = e.verts
+        bound_adj.setdefault(a, set()).add(b)
+        bound_adj.setdefault(b, set()).add(a)
+    loops = []
+    remaining = set(bound_adj)
+    while remaining:
+        seed = remaining.pop()
+        component = {seed}
+        pending = [seed]
+        while pending:
+            for neighbor in bound_adj[pending.pop()]:
+                if neighbor in remaining:
+                    remaining.remove(neighbor)
+                    component.add(neighbor)
+                    pending.append(neighbor)
+        loops.append(component)
+
+    if len(loops) >= 2:
+        # The two largest open rings are generally the start/end of a sleeve.
+        rings = sorted(loops, key=lambda group: len(group), reverse=True)[:2]
+        centers = [sum((positions[v] for v in ring), Vector((0, 0, 0))) / len(ring)
+                   for ring in rings]
+        difference = centers[1] - centers[0]
+        axis = max(range(3), key=lambda i: abs(difference[i]))
+        seeds = rings[0] if centers[0][axis] <= centers[1][axis] else rings[1]
+    elif loops and len(loops[0]) < len(verts) * .65:
+        # One genuine opening (for example a sleeve with its other end capped).
+        seeds = loops[0]
+    else:
+        # Closed mesh or an open planar patch with perimeter-only boundary:
+        # start from one end of the longest axis, not the entire perimeter.
+        axis = max(range(3), key=lambda i: max(p[i] for p in positions.values()) -
+                   min(p[i] for p in positions.values()))
+        coord_min = min(p[axis] for p in positions.values())
+        coord_max = max(p[axis] for p in positions.values())
+        tolerance = max(1e-6, (coord_max-coord_min)*.025)
+        seeds = {v for v in verts if positions[v][axis] <= coord_min + tolerance}
+
+    # Multi-source Dijkstra returns world-space geodesic distances. Index is
+    # a tie-breaker so BMesh vertex objects are never heap-compared.
+    distances = {v: math.inf for v in verts}
+    heap = []
+    for ordinal, v in enumerate(seeds):
+        distances[v] = 0.0
+        heapq.heappush(heap, (0.0, ordinal, v))
+    counter = len(heap)
+    while heap:
+        distance, _, v = heapq.heappop(heap)
+        if distance > distances[v]:
+            continue
+        for other, weight in adjacency[v]:
+            next_distance = distance + weight
+            if next_distance < distances[other]:
+                distances[other] = next_distance
+                heapq.heappush(heap, (next_distance, counter, other))
+                counter += 1
+    maximum = max((d for d in distances.values() if math.isfinite(d)), default=0)
+    if maximum < 1e-8:
+        return {v: 0.5 for v in verts}
+    return {v: clamp(distances[v] / maximum) if math.isfinite(distances[v]) else 0.5
+            for v in verts}
 
 def world_normal(obj, loop, normal_matrix):
     n = loop.vert.normal if loop.face.smooth else loop.face.normal
@@ -368,6 +490,8 @@ def apply_profile(context, profile):
     mat=shared_material(s.image) if s.assign_material else None
     cache={}
     count=0
+    view = viewport_projection(context) if s.projection == 'SCREEN' else None
+    front = (view.view_rotation @ Vector((0,0,1))).normalized() if view else None
     for obj,bm,faces in selected:
         uv=uv_layer(bm,True)
         modes,deltas=ao_layers(bm)
@@ -376,19 +500,32 @@ def apply_profile(context, profile):
         solid=profile=="Solid Shaded"
         trees=occluders(context,obj,s,cache) if s.ao_enabled and not solid else []
         values=sample_selected_ao(obj,faces,normal_matrix,trees,s)
-        for region in groups(faces,s.bounds):
-            verts=list(bm.verts) if s.bounds=='OBJECT' else {v for f in region for v in f.verts}
-            zs=[(obj.matrix_world @ v.co).z for v in verts]
-            low,high=min(zs),max(zs)
-            span=high-low
+        # Topology Flow needs connected regions to avoid crossing empty space,
+        # including when the overall bounds setting is Selection or Object.
+        region_mode = 'ISLANDS' if s.projection == 'TOPO_FLOW' else s.bounds
+        for region in groups(faces,region_mode):
+            verts=list(bm.verts) if s.bounds=='OBJECT' and s.projection!='TOPO_FLOW' else {v for f in region for v in f.verts}
+            if s.projection == 'TOPO_FLOW':
+                flow=topology_flow_values(region,obj)
+            elif s.projection == 'SCREEN':
+                positions={v:projected_screen_y(view,obj.matrix_world @ v.co) for v in verts}
+                low, high = min(positions.values()), max(positions.values())
+                span=high-low
+            else:
+                positions={v:(obj.matrix_world @ v.co).z for v in verts}
+                low, high = min(positions.values()), max(positions.values())
+                span=high-low
             for f in region:
                 if slot is not None:
                     f.material_index=slot
                 count+=1
                 for l in f.loops:
                     n=world_normal(obj,l,normal_matrix)
-                    h=clamp(((obj.matrix_world @ l.vert.co).z-low)/span) if span>1e-8 else clamp(.46+.54*n.z)
-                    base=s.solid_value if solid else profile_value(profile,h,n.z,s.height_mix,s.repeats,s.phase)
+                    lighting_axis = n.dot(front) if front is not None else n.z
+                    h=(flow[l.vert] if s.projection=='TOPO_FLOW' else
+                       clamp((positions[l.vert]-low)/span) if span>1e-8 else
+                       clamp(.46+.54*lighting_axis))
+                    base=s.solid_value if solid else profile_value(profile,h,lighting_axis,s.height_mix,s.repeats,s.phase)
                     occ=0. if solid else values.get(l,0.)
                     v=clamp(base*(1-s.ao_strength*occ))
                     l[uv].uv=(u_center(s.index,s.bands),v)
@@ -486,6 +623,19 @@ class GM_OT_Generate(bpy.types.Operator):
         except (RuntimeError,ValueError) as e:
             self.report({'ERROR'},str(e)); return {'CANCELLED'}
         self.report({'INFO'}, f"Created {im.name} ({im.size[0]} × {im.size[1]})")
+        return {'FINISHED'}
+
+class GM_OT_GeneratePreset(bpy.types.Operator):
+    bl_idname="gm.generate_preset"
+    bl_label="4-Colour Preset"
+    bl_description="Create a single 4-band gradient atlas: mid grey, blue, red, yellow"
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,context):
+        try:
+            im=generate_basic_preset(context.scene.gradient_mapper)
+        except (RuntimeError,ValueError) as e:
+            self.report({'ERROR'},str(e)); return {'CANCELLED'}
+        self.report({'INFO'},f"Created {im.name}: Grey / Blue / Red / Yellow")
         return {'FINISHED'}
 
 class GM_OT_Load(bpy.types.Operator,ImportHelper):
@@ -669,6 +819,7 @@ class GM_PT_Panel(bpy.types.Panel):
         row=box.row(align=True)
         row.operator("gm.generate_map",text="Generate Map")
         row.operator("gm.load_map",text="Load Map",icon='FILE_FOLDER')
+        box.operator("gm.generate_preset",text="4-Colour Preset: Grey / Blue / Red / Yellow",icon='COLOR')
         box.template_ID(s,"image")
         if s.image:
             # Single continuous image preview; the numbered buttons below
@@ -713,7 +864,14 @@ class GM_PT_Panel(bpy.types.Panel):
         box=layout.box()
         box.label(text="Projection")
         box.prop(s,"bounds")
-        box.label(text="Lighting: Top Down (+Z)")
+        box.prop(s,"projection",text="Type")
+        if s.projection=='SCREEN':
+            box.label(text="Uses current 3D viewport",icon='VIEW_CAMERA')
+        elif s.projection=='TOPO_FLOW':
+            box.label(text="Follows selected mesh edges",icon='MOD_CURVE')
+            box.label(text="Flip Y to reverse flow")
+        else:
+            box.label(text="World lighting: +Z")
         box=layout.box()
         box.label(text="Apply Material")
         col=box.column(align=True)
@@ -737,7 +895,6 @@ class GM_PT_Panel(bpy.types.Panel):
         for key,name in CONTRAST_ACTIONS:
             right.operator("gm.adjust_uv",text=name).action=key
         col.operator("gm.adjust_uv",text="Flip Y").action='FLIP'
-        col.operator("gm.adjust_uv",text="Flatten Y").action='FLAT'
         box=layout.box()
         if fold(box,s,"show_ao","Ambient Occlusion"):
             box.prop(s,"ao_enabled")
@@ -758,7 +915,7 @@ class GM_PT_Panel(bpy.types.Panel):
             layout.prop(s,"assign_material")
             layout.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
-CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
+CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
          GM_OT_Apply, GM_OT_Adjust, GM_OT_Recalculate, GM_PT_Panel)
 
 def register():
