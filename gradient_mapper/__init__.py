@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 1),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 2),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -80,6 +80,24 @@ def adjusted_value(action, value, average, low, high, boundary='CLAMP'):
     else:
         result = value
     return bounded_uv_y(result, boundary)
+
+def boosted_occlusion(raw_ao, boost):
+    """Nonlinear occlusion gain; 1.0 reproduces v0.5.1 shading.
+
+    A surface close to an occluder may have only a few hemisphere rays hit.
+    Raising the slider from Strength=0 to 1 cannot amplify that tiny fraction;
+    exponentiating the *unoccluded* fraction makes low hit counts useful while
+    preserving exactly 0 for open space and exactly 1 for fully blocked space.
+    """
+    raw_ao = clamp(raw_ao)
+    return -math.expm1(max(1.0, boost) * math.log1p(-raw_ao)) if raw_ao < 1.0 else 1.0
+
+
+def shade_ao_uv(base, raw_ao, strength, boost, boundary):
+    """Apply stronger AO in UV Y, leaving band selection/U untouched."""
+    shadow = clamp(strength) * boosted_occlusion(raw_ao, boost)
+    return bounded_uv_y(base * (1.0 - shadow), boundary)
+
 
 def u_center(index, count):
     return (max(0, min(index, count-1)) + .5) / count
@@ -288,7 +306,10 @@ class GM_Settings(bpy.types.PropertyGroup):
         default='CLAMP', update=lambda self, context: update_uv_boundary(self, context))
     ao_enabled: BoolProperty(name="Ambient Occlusion", default=False,
                              description="Enable raycast AO and reveal its settings")
-    ao_strength: FloatProperty(name="Strength", default=.35,min=0,max=1, subtype='FACTOR')
+    ao_strength: FloatProperty(name="Strength", default=.35,min=0,max=1, subtype='FACTOR',
+                               description="Amount of AO darkening applied to selected UVs")
+    ao_boost: FloatProperty(name="Boost", default=12.,min=1.,max=64.,precision=1,
+                            description="Amplify weak ray occlusion. 1 = original AO, 12 = noticeably stronger, 32+ = dramatic shadows")
     ao_distance: FloatProperty(name="Ray distance", default=.25,min=.00001, subtype='DISTANCE')
     rays: IntProperty(name="Samples", default=32,min=4,max=256)
     bias: FloatProperty(name="Normal bias", default=.0001,min=.000001, subtype='DISTANCE')
@@ -901,7 +922,7 @@ def apply_profile(context, profile):
                           profile_value(profile,h,lighting_axis,s.height_mix,
                                         s.repeats,s.phase,custom_mapping))
                     occ=0. if solid else values.get(l,0.)
-                    v=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
+                    v=shade_ao_uv(base,occ,s.ao_strength,s.ao_boost,s.uv_boundary)
                     local_x = clamp((x_positions[l.vert]-x_low)/x_span) if x_span>1e-8 else .5
                     if s.x_scale == 'ONE':
                         u = full_u(local_x, s.image.size[0])
@@ -980,7 +1001,7 @@ def recalc_ao(context):
                 base=bounded_uv_y(old+l[delta], s.uv_boundary)
                 n=world_normal(obj,l,normal_matrix)
                 occ=values.get(l,0.)
-                new=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
+                new=shade_ao_uv(base,occ,s.ao_strength,s.ao_boost,s.uv_boundary)
                 l[uv].uv.y=new
                 l[delta]=base-new
                 touched=True
@@ -1392,6 +1413,7 @@ class GM_PT_Panel(bpy.types.Panel):
         box.prop(s,"ao_enabled",text="Ambient Occlusion")
         if s.ao_enabled:
             box.prop(s,"ao_strength")
+            box.prop(s,"ao_boost")
             box.prop(s,"ao_distance")
             box.prop(s,"rays")
             box.prop(s,"self_ao")
