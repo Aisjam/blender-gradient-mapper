@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 2, 0),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 3, 0),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -41,6 +41,36 @@ def parse_suffix(name):
     # Also accept datablock duplicate suffix .001.
     match = re.search(r"_(\d+)x(\d+)(?:\.[a-zA-Z]+)?(?:\.\d{3})?$", name, re.I)
     return tuple(map(int, match.groups())) if match else None
+
+def bounded_uv_y(value, boundary):
+    """UV Y mapping for edits; REPEAT and MIRROR intentionally stay unbounded.
+
+    Sampling is controlled by the Image Texture node extension. This is key:
+    wrapping the numeric V modulo 1 here loses useful repeat/mirror information
+    when artists make further contrast and brightness edits.
+    """
+    return clamp(value) if boundary == 'CLAMP' else value
+
+def adjusted_value(action, value, average, low, high, boundary='CLAMP'):
+    """Pure adjustment shared by buttons and the scroll-wheel modal tool."""
+    add = {'UP10': .10, 'UP1': .01, 'DOWN10': -.10, 'DOWN1': -.01}
+    multiply = {'EXPAND': 1.10, 'CONTRAST_UP10': 1.10,
+                'CONTRAST_UP1': 1.01, 'CONTRAST_DOWN1': .99,
+                'COMPRESS': .90, 'CONTRAST_DOWN10': .90}
+    if action in add:
+        result = value + add[action]
+    elif action in multiply:
+        result = average + (value - average)*multiply[action]
+    elif action == 'FLIP':
+        # Reverse around the gradient's base-range midpoint, preserving wraps.
+        result = 1.0 - value
+    elif action == 'FLAT':
+        result = average
+    elif action == 'NORMALIZE' and high-low > 1e-8:
+        result = (value-low)/(high-low)
+    else:
+        result = value
+    return bounded_uv_y(result, boundary)
 
 def u_center(index, count):
     return (max(0, min(index, count-1)) + .5) / count
@@ -125,12 +155,21 @@ class GM_Settings(bpy.types.PropertyGroup):
     projection: EnumProperty(name="Projection", items=[
         ('TOP_DOWN','Top Down (+Z)','Project selected geometry by world-space height and normals'),
         ('SCREEN','Screen (View)','Map vertical gradient from the current 3D viewport projection'),
-        ('TOPO_FLOW','Topology Flow','Follow mesh edges from one open boundary to the other, useful on bent sleeves')
+        ('TOPO_FLOW','Topology Flow','Follow mesh edges from one open boundary to the other, useful on bent sleeves'),
+        ('WORLD_X','World X','Project along world X, useful for side-facing geometry'),
+        ('WORLD_Y','World Y','Project along world Y, useful for front/back-facing geometry'),
+        ('LOCAL_Z','Object Local Z','Project along local Z regardless of object rotation'),
+        ('RADIAL','Radial (XY)','Project by distance from the selected region center in world XY')
     ], default='TOP_DOWN')
     height_mix: FloatProperty(name="Height influence", default=.75, min=0,max=1, subtype='FACTOR')
     repeats: FloatProperty(name="Metal folds", default=1.5,min=.5,max=6)
     phase: FloatProperty(name="Metal phase", default=.12,min=0,max=2)
     solid_value: FloatProperty(name="Solid Y", default=.5, min=0,max=1, subtype='FACTOR')
+    uv_boundary: EnumProperty(name="Vertical UV", description="How gradient V behaves outside 0–1", items=[
+        ('CLAMP','Clamp','Keep V within 0–1, holding the edge colours'),
+        ('REPEAT','Repeat','Let V extend past 0–1 and repeat the texture vertically'),
+        ('MIRROR','Mirror','Let V extend past 0–1 and mirror the texture at each edge')],
+        default='CLAMP', update=lambda self, context: update_uv_boundary(self, context))
     ao_enabled: BoolProperty(name="Apply AO", default=True)
     ao_strength: FloatProperty(name="Strength", default=.35,min=0,max=1, subtype='FACTOR')
     ao_distance: FloatProperty(name="Ray distance", default=.25,min=.00001, subtype='DISTANCE')
@@ -203,12 +242,25 @@ def generate_basic_preset(s):
         colour.shadow, colour.mid, colour.highlight = defaults
     return generate_map(s)
 
-def shared_material(image):
+def update_uv_boundary(settings, context):
+    """Synchronise add-on materials to the atlas wrap mode, on settings change."""
+    image = settings.image
+    if image is None:
+        return
+    extension = 'EXTEND' if settings.uv_boundary == 'CLAMP' else settings.uv_boundary
+    for mat in bpy.data.materials:
+        if mat.get('gm_material') and mat.use_nodes:
+            node = mat.node_tree.nodes.get('Gradient Map')
+            if node and node.type == 'TEX_IMAGE' and node.image == image:
+                node.extension = extension
+
+def shared_material(image, boundary='CLAMP'):
     # Reuse only add-on-owned materials referencing this exact image.
     for mat in bpy.data.materials:
         if mat.get("gm_material") and mat.use_nodes:
             tex = mat.node_tree.nodes.get("Gradient Map")
             if tex and tex.type == 'TEX_IMAGE' and tex.image == image:
+                tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
                 return mat
     mat = bpy.data.materials.new("GM | " + image.name)
     mat["gm_material"] = True
@@ -221,7 +273,7 @@ def shared_material(image):
     tex = nodes.new("ShaderNodeTexImage")
     tex.name = "Gradient Map"
     tex.image = image
-    tex.extension = 'EXTEND'
+    tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
     tex.interpolation = 'Linear'
     tex.location = (-300,0)
     emission = nodes.new("ShaderNodeEmission")
@@ -487,7 +539,7 @@ def apply_profile(context, profile):
     if s.bands > s.image.size[0]:
         raise ValueError("Band count exceeds image width.")
     s.index=min(s.index,s.bands-1)
-    mat=shared_material(s.image) if s.assign_material else None
+    mat=shared_material(s.image, s.uv_boundary) if s.assign_material else None
     cache={}
     count=0
     view = viewport_projection(context) if s.projection == 'SCREEN' else None
@@ -505,29 +557,59 @@ def apply_profile(context, profile):
         region_mode = 'ISLANDS' if s.projection == 'TOPO_FLOW' else s.bounds
         for region in groups(faces,region_mode):
             verts=list(bm.verts) if s.bounds=='OBJECT' and s.projection!='TOPO_FLOW' else {v for f in region for v in f.verts}
+            flow = None
+            center = None
             if s.projection == 'TOPO_FLOW':
                 flow=topology_flow_values(region,obj)
-            elif s.projection == 'SCREEN':
-                positions={v:projected_screen_y(view,obj.matrix_world @ v.co) for v in verts}
-                low, high = min(positions.values()), max(positions.values())
-                span=high-low
             else:
-                positions={v:(obj.matrix_world @ v.co).z for v in verts}
+                if s.projection == 'RADIAL':
+                    # The region's own center, not the object's origin, controls the radial gradient.
+                    samples = {v for f in region for v in f.verts}
+                    center = sum((obj.matrix_world @ v.co for v in samples), Vector((0,0,0))) / len(samples)
+                def projected_value(vertex):
+                    wp = obj.matrix_world @ vertex.co
+                    if s.projection == 'SCREEN':
+                        return projected_screen_y(view,wp)
+                    if s.projection == 'WORLD_X':
+                        return wp.x
+                    if s.projection == 'WORLD_Y':
+                        return wp.y
+                    if s.projection == 'LOCAL_Z':
+                        return vertex.co.z
+                    if s.projection == 'RADIAL':
+                        return math.hypot(wp.x-center.x, wp.y-center.y)
+                    return wp.z
+                positions={v:projected_value(v) for v in verts}
                 low, high = min(positions.values()), max(positions.values())
                 span=high-low
+            if s.projection == 'WORLD_X':
+                light_axis = Vector((1,0,0))
+            elif s.projection == 'WORLD_Y':
+                light_axis = Vector((0,1,0))
+            elif s.projection == 'LOCAL_Z':
+                light_axis = (obj.matrix_world.to_3x3() @ Vector((0,0,1))).normalized()
+            else:
+                light_axis = Vector((0,0,1))
             for f in region:
                 if slot is not None:
                     f.material_index=slot
                 count+=1
                 for l in f.loops:
                     n=world_normal(obj,l,normal_matrix)
-                    lighting_axis = n.dot(front) if front is not None else n.z
+                    if front is not None:
+                        lighting_axis = n.dot(front)
+                    elif s.projection == 'RADIAL':
+                        point = obj.matrix_world @ l.vert.co
+                        radial = Vector((point.x-center.x,point.y-center.y,0))
+                        lighting_axis = n.dot(radial.normalized()) if radial.length_squared > 1e-12 else n.z
+                    else:
+                        lighting_axis = n.dot(light_axis)
                     h=(flow[l.vert] if s.projection=='TOPO_FLOW' else
                        clamp((positions[l.vert]-low)/span) if span>1e-8 else
                        clamp(.46+.54*lighting_axis))
                     base=s.solid_value if solid else profile_value(profile,h,lighting_axis,s.height_mix,s.repeats,s.phase)
                     occ=0. if solid else values.get(l,0.)
-                    v=clamp(base*(1-s.ao_strength*occ))
+                    v=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
                     l[uv].uv=(u_center(s.index,s.bands),v)
                     l[modes]=2 if solid else 1
                     l[deltas]=base-v
@@ -553,18 +635,7 @@ def adjust_uvs(context, action):
         mode=bm.loops.layers.int.get(MODE)
         delta=bm.loops.layers.float.get(DELTA)
         def transform(v):
-            if action=='UP10': return clamp(v+.10)
-            if action=='DOWN10': return clamp(v-.10)
-            if action=='UP1': return clamp(v+.01)
-            if action=='DOWN1': return clamp(v-.01)
-            if action=='FLIP': return 1-v
-            if action=='FLAT': return avg
-            if action in {'EXPAND','CONTRAST_UP10'}: return clamp(avg+(v-avg)*1.10)
-            if action=='CONTRAST_UP1': return clamp(avg+(v-avg)*1.01)
-            if action=='CONTRAST_DOWN1': return clamp(avg+(v-avg)*.99)
-            if action in {'COMPRESS','CONTRAST_DOWN10'}: return clamp(avg+(v-avg)*.90)
-            if action=='NORMALIZE': return clamp((v-lo)/(hi-lo)) if hi-lo>1e-8 else v
-            return v
+            return adjusted_value(action, v, avg, lo, hi, s.uv_boundary)
         for l in loops:
             if action=='INDEX':
                 l[uv].uv.x=u_center(s.index,s.bands)
@@ -577,7 +648,7 @@ def adjust_uvs(context, action):
                     l[mode]=2
                     l[delta]=0.
                 else:
-                    l[delta]=transform(clamp(old+l[delta]))-new
+                    l[delta]=transform(bounded_uv_y(old+l[delta], s.uv_boundary))-new
         count+=len(faces)
         update_mesh(obj)
     return count
@@ -601,10 +672,10 @@ def recalc_ao(context):
                 if l[mode]!=1:
                     continue
                 old=l[uv].uv.y
-                base=clamp(old+l[delta])
+                base=bounded_uv_y(old+l[delta], s.uv_boundary)
                 n=world_normal(obj,l,normal_matrix)
                 occ=values.get(l,0.)
-                new=clamp(base*(1-s.ao_strength*occ))
+                new=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
                 l[uv].uv.y=new
                 l[delta]=base-new
                 touched=True
@@ -768,10 +839,10 @@ class GM_OT_Apply(EditOperator,bpy.types.Operator):
         self.report({'INFO'},f"{self.profile}: {count} faces")
         return {'FINISHED'}
 
-TONE_ACTIONS=[('UP10','Lighten 10%'),('UP1','Lighten 1%'),('DOWN1','Darken 1%'),('DOWN10','Darken 10%')]
+BRIGHTNESS_ACTIONS=[('UP10','Lighten 10%'),('UP1','Lighten 1%'),('DOWN1','Darken 1%'),('DOWN10','Darken 10%')]
 CONTRAST_ACTIONS=[('CONTRAST_UP10','Increase 10%'),('CONTRAST_UP1','Increase 1%'),
                   ('CONTRAST_DOWN1','Decrease 1%'),('CONTRAST_DOWN10','Decrease 10%')]
-ACTIONS=TONE_ACTIONS+CONTRAST_ACTIONS+[
+ACTIONS=BRIGHTNESS_ACTIONS+CONTRAST_ACTIONS+[
     ('FLIP','Flip Y'),('FLAT','Flatten Y'),('NORMALIZE','Normalize Y'),
     # Preserve the original operator actions for scripts and existing shortcuts.
     ('EXPAND','Expand Y'),('COMPRESS','Compress Y'),('INDEX','Change Gradient Index')]
@@ -804,6 +875,78 @@ def fold(layout,s,prop,text):
     row=layout.row()
     row.prop(s,prop,text=text,icon='TRIA_DOWN' if getattr(s,prop) else 'TRIA_RIGHT',emboss=False)
     return getattr(s,prop)
+
+class GM_OT_ScrollAdjust(EditOperator, bpy.types.Operator):
+    """Temporarily capture mouse wheel for the selected faces' UV Y values.
+
+    Only while active: Wheel=brightness 10%, Shift+Wheel=brightness 1%,
+    Ctrl+Wheel=contrast 10%, Ctrl+Shift+Wheel=contrast 1%.
+    Enter/LMB confirms; Esc/RMB restores initial UVs and AO bookkeeping.
+    Normal viewport wheel zoom remains untouched when this tool is not active.
+    """
+    bl_idname = 'gm.scroll_adjust'
+    bl_label = 'Scroll Adjust Brightness / Contrast'
+    bl_description = 'Interactive wheel adjustments: Wheel brightness; Shift fine; Ctrl contrast; Enter confirm, Esc cancel'
+    bl_options = {'REGISTER','UNDO','BLOCKING'}
+
+    @classmethod
+    def poll(cls,context):
+        return context.mode == 'EDIT_MESH' and context.area is not None and context.area.type == 'VIEW_3D'
+
+    def invoke(self, context, event):
+        self._snapshot=[]
+        for obj,bm,faces in targets(context):
+            uv=uv_layer(bm)
+            if uv is None:
+                continue
+            mode=bm.loops.layers.int.get(MODE)
+            delta=bm.loops.layers.float.get(DELTA)
+            original=[(loop, loop[uv].uv.y,
+                       loop[delta] if delta else None,
+                       loop[mode] if mode else None)
+                      for face in faces for loop in face.loops]
+            if original:
+                self._snapshot.append((obj,uv,delta,mode,original))
+        if not self._snapshot:
+            self.report({'WARNING'}, 'Select mapped mesh faces to adjust')
+            return {'CANCELLED'}
+        self._origin_area=context.area
+        self._origin_area.header_text_set('Gradient Mapper: Wheel = Brightness 10% | Shift = 1% | Ctrl = Contrast 10% | Ctrl+Shift = 1% | Enter/Click = Confirm | Esc/RMB = Cancel')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def _end(self, context, restore):
+        if restore:
+            for obj,uv,delta,mode,original in self._snapshot:
+                for loop, y, ao, category in original:
+                    loop[uv].uv.y=y
+                    if delta is not None:
+                        loop[delta]=ao
+                    if mode is not None:
+                        loop[mode]=category
+                update_mesh(obj)
+        self._origin_area.header_text_set(None)
+        return {'CANCELLED'} if restore else {'FINISHED'}
+
+    def modal(self, context, event):
+        if context.mode != 'EDIT_MESH':
+            return self._end(context, True)
+        if event.type in {'ESC','RIGHTMOUSE'} and event.value == 'PRESS':
+            return self._end(context, True)
+        if event.type in {'RET','NUMPAD_ENTER','LEFTMOUSE'} and event.value == 'PRESS':
+            return self._end(context, False)
+        if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+            increasing = event.type == 'WHEELUPMOUSE'
+            if event.ctrl:
+                action = ('CONTRAST_UP1' if increasing else 'CONTRAST_DOWN1') if event.shift else ('CONTRAST_UP10' if increasing else 'CONTRAST_DOWN10')
+            else:
+                action = ('UP1' if increasing else 'DOWN1') if event.shift else ('UP10' if increasing else 'DOWN10')
+            adjust_uvs(context, action)
+            if context.area is not None:
+                context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        # Allow pointer movement, not viewport zoom while the tool is active.
+        return {'RUNNING_MODAL'}
 
 class GM_PT_Panel(bpy.types.Panel):
     bl_idname="GM_PT_gradient_mapper"
@@ -870,6 +1013,12 @@ class GM_PT_Panel(bpy.types.Panel):
         elif s.projection=='TOPO_FLOW':
             box.label(text="Follows selected mesh edges",icon='MOD_CURVE')
             box.label(text="Flip Y to reverse flow")
+        elif s.projection=='RADIAL':
+            box.label(text="Distance from selection centre")
+        elif s.projection=='LOCAL_Z':
+            box.label(text="Object's local upward direction")
+        elif s.projection in {'WORLD_X','WORLD_Y'}:
+            box.label(text="World-axis gradient and lighting")
         else:
             box.label(text="World lighting: +Z")
         box=layout.box()
@@ -889,12 +1038,17 @@ class GM_PT_Panel(bpy.types.Panel):
         col.enabled=context.mode=='EDIT_MESH'
         row=col.row(align=True)
         left=row.column(align=True); right=row.column(align=True)
-        left.label(text="Tone"); right.label(text="Contrast")
-        for key,name in TONE_ACTIONS:
+        left.label(text="Brightness"); right.label(text="Contrast")
+        for key,name in BRIGHTNESS_ACTIONS:
             left.operator("gm.adjust_uv",text=name).action=key
         for key,name in CONTRAST_ACTIONS:
             right.operator("gm.adjust_uv",text=name).action=key
         col.operator("gm.adjust_uv",text="Flip Y").action='FLIP'
+        col.operator('gm.scroll_adjust',text='Scroll Adjust  (Ctrl+Alt+W)',icon='EVENT_W')
+        box.prop(s, 'uv_boundary', text='UV Y Boundary')
+        if s.uv_boundary != 'CLAMP':
+            box.label(text='V can go beyond 0–1',icon='INFO')
+            box.label(text='Repeat may create a hard seam')
         box=layout.box()
         if fold(box,s,"show_ao","Ambient Occlusion"):
             box.prop(s,"ao_enabled")
@@ -916,14 +1070,27 @@ class GM_PT_Panel(bpy.types.Panel):
             layout.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
-         GM_OT_Apply, GM_OT_Adjust, GM_OT_Recalculate, GM_PT_Panel)
+         GM_OT_Apply, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
+
+ADDON_KEYMAPS = []
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.gradient_mapper=PointerProperty(type=GM_Settings)
+    # Only launch the wheel-capture tool on demand. The scroll wheel itself
+    # stays assigned to normal viewport zoom when the tool is inactive.
+    wm = bpy.context.window_manager
+    config = wm.keyconfigs.addon if wm else None
+    if config:
+        km = config.keymaps.new(name='Mesh', space_type='EMPTY')
+        kmi = km.keymap_items.new('gm.scroll_adjust', 'W', 'PRESS', ctrl=True, alt=True)
+        ADDON_KEYMAPS.append((km,kmi))
 
 def unregister():
+    for km,kmi in ADDON_KEYMAPS:
+        km.keymap_items.remove(kmi)
+    ADDON_KEYMAPS.clear()
     del bpy.types.Scene.gradient_mapper
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
