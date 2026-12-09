@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 3, 0),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 4, 0),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -24,7 +24,11 @@ from mathutils.bvhtree import BVHTree
 UV_NAME = "GradientUV"
 DELTA = "_gm_ao_delta"
 MODE = "_gm_mode"
-PROFILES = ("Diffuse", "Matte", "Metallic", "Glossy", "Brushed", "Toon", "Solid Shaded")
+# The former Metallic/Glossy algorithms are preserved as Folded Metal and
+# Soft Highlight, after Brushed and Toon. Metallic and Glossy now use sharper,
+# quadratic-response highlights.
+PROFILES = ("Diffuse", "Matte", "Metallic", "Glossy", "Brushed", "Toon",
+            "Folded Metal", "Soft Highlight", "Solid Shaded", "Custom")
 DEFAULTS = (
     # A neutral grey plus blue, red, yellow; neutral/base colour is at V=0.5.
     ((.19,.19,.19), (.53,.53,.53), (.91,.91,.91)),
@@ -75,7 +79,18 @@ def adjusted_value(action, value, average, low, high, boundary='CLAMP'):
 def u_center(index, count):
     return (max(0, min(index, count-1)) + .5) / count
 
-def profile_value(profile, h, normal_z, height_mix, repeats=1.5, phase=.12):
+def parabolic_peak(value, center, half_width):
+    """Compact quadratic highlight: zero outside its horizontal support.
+
+    Unlike Gaussian or triangle-wave bands, this gives a crisp but curved
+    highlight. The vertex density determines how well it can be represented.
+    """
+    distance = (value-center) / max(1e-6, half_width)
+    return max(0.0, 1.0 - distance*distance)
+
+
+def profile_value(profile, h, normal_z, height_mix, repeats=1.5, phase=.12,
+                  custom_mapping=None):
     # +Z light: upward normals bright, undersides dark. Height is selection-relative.
     light = clamp(.46 + .54 * normal_z)
     t = clamp(height_mix*h + (1-height_mix)*light)
@@ -84,9 +99,26 @@ def profile_value(profile, h, normal_z, height_mix, repeats=1.5, phase=.12):
     if profile == "Matte":
         return .30 + .40*t
     if profile == "Metallic":
-        return .07 + .88*(1-abs((h*2*repeats+phase)%2-1)) * (.72+.28*light)
+        # Two hard parabolic highlights separated by a dark reflection break.
+        # More dramatic than the old triangular Folded Metal response.
+        first = parabolic_peak(t, .28, .23)
+        second = parabolic_peak(t, .79, .16)
+        return .025 + .95 * max(first, second) * (.83 + .17*light)
     if profile == "Glossy":
+        # A very narrow quadratic specular band on a relatively dark base.
+        return clamp(.045 + .13*t + .82*parabolic_peak(t, .70, .165))
+    if profile == "Folded Metal":
+        # The original v0.3.0 Metallic behaviour, unchanged.
+        return .07 + .88*(1-abs((h*2*repeats+phase)%2-1)) * (.72+.28*light)
+    if profile == "Soft Highlight":
+        # The original v0.3.0 Glossy behaviour, unchanged.
         return clamp(.18 + .27*t + .55*math.exp(-((h-.68)/.105)**2))
+    if profile == "Custom":
+        # Native editable Blender CurveMapping, evaluated at the projected
+        # height/normal input and baked into Y like every other profile.
+        if custom_mapping is None:
+            return t
+        return custom_mapping.evaluate(custom_mapping.curves[0], t)
     if profile == "Brushed":
         return .12 + .70*(.5-.5*math.cos(h*TAU*5))*(.72+.28*light)
     if profile == "Toon":
@@ -183,6 +215,60 @@ class GM_Settings(bpy.types.PropertyGroup):
     show_ao: BoolProperty(default=False, name="Ambient Occlusion")
     show_advanced: BoolProperty(default=False, name="Advanced Settings")
     show_colors: BoolProperty(default=False, name="Edit Gradient Colors")
+    show_custom_curve: BoolProperty(default=False, name="Custom Response Curve")
+    # A node group stores Blender's native CurveMapping, independently of the
+    # exported shader: only its evaluated UVs are ever exported.
+    custom_curve_tree: PointerProperty(name="Custom Curve Data", type=bpy.types.NodeTree)
+
+CUSTOM_NODE_NAME = "Gradient Mapper Custom Response"
+
+
+def custom_curve_node(settings, create=False):
+    """Get the scene's editable CurveMapping, backed by a persistent node tree.
+
+    ShaderNodeFloatCurve exposes a native CurveMapping property and therefore
+    supports layout.template_curve_mapping. The node group is *not* referenced
+    by the game material, so all exported geometry remains ordinary UVs.
+    """
+    tree = settings.custom_curve_tree
+    if tree is None and create:
+        tree = bpy.data.node_groups.new("GM | Custom Response Curve", 'ShaderNodeTree')
+        tree.use_fake_user = True  # Preserve the editor when no node uses it.
+        settings.custom_curve_tree = tree
+    if tree is None:
+        return None
+    node = tree.nodes.get(CUSTOM_NODE_NAME)
+    if node is None and create:
+        node = tree.nodes.new('ShaderNodeFloatCurve')
+        node.name = CUSTOM_NODE_NAME
+        node.label = "Custom UV Y Profile (not a runtime shader)"
+        mapping = node.mapping
+        mapping.initialize()
+        mapping.clip_min_x, mapping.clip_max_x = 0.0, 1.0
+        mapping.clip_min_y, mapping.clip_max_y = 0.0, 1.0
+        mapping.use_clip = False  # Values outside 0–1 work with Repeat/Mirror.
+        curve = mapping.curves[0]
+        curve.points.new(.25, .10)
+        curve.points.new(.75, .90)
+        mapping.update()
+    return node
+
+
+def reset_custom_curve(settings):
+    node = custom_curve_node(settings, create=True)
+    mapping = node.mapping
+    points = mapping.curves[0].points
+    for point in tuple(points)[1:-1]:
+        points.remove(point)
+    remaining = sorted(tuple(points), key=lambda point: point.location.x)
+    if len(remaining) == 2:
+        remaining[0].location = (0.0, 0.0)
+        remaining[-1].location = (1.0, 1.0)
+        for point in remaining:
+            point.handle_type = 'AUTO'
+    mapping.update()
+    return node
+
 
 def ensure_colors(s):
     while len(s.colors) < s.bands:
@@ -540,6 +626,11 @@ def apply_profile(context, profile):
         raise ValueError("Band count exceeds image width.")
     s.index=min(s.index,s.bands-1)
     mat=shared_material(s.image, s.uv_boundary) if s.assign_material else None
+    custom_mapping = None
+    if profile == "Custom":
+        node = custom_curve_node(s, create=True)
+        custom_mapping = node.mapping
+        custom_mapping.update()  # Reflect newly dragged handles immediately.
     cache={}
     count=0
     view = viewport_projection(context) if s.projection == 'SCREEN' else None
@@ -607,7 +698,9 @@ def apply_profile(context, profile):
                     h=(flow[l.vert] if s.projection=='TOPO_FLOW' else
                        clamp((positions[l.vert]-low)/span) if span>1e-8 else
                        clamp(.46+.54*lighting_axis))
-                    base=s.solid_value if solid else profile_value(profile,h,lighting_axis,s.height_mix,s.repeats,s.phase)
+                    base=(s.solid_value if solid else
+                          profile_value(profile,h,lighting_axis,s.height_mix,
+                                        s.repeats,s.phase,custom_mapping))
                     occ=0. if solid else values.get(l,0.)
                     v=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
                     l[uv].uv=(u_center(s.index,s.bands),v)
@@ -834,9 +927,23 @@ class GM_OT_Apply(EditOperator,bpy.types.Operator):
     def execute(self,context):
         try:
             count=apply_profile(context,self.profile)
-        except ValueError as e:
+        except (ValueError, RuntimeError) as e:
             self.report({'WARNING'},str(e)); return {'CANCELLED'}
+        if self.profile == "Custom":
+            context.scene.gradient_mapper.show_custom_curve = True
         self.report({'INFO'},f"{self.profile}: {count} faces")
+        return {'FINISHED'}
+
+class GM_OT_ResetCustomCurve(bpy.types.Operator):
+    bl_idname = "gm.reset_custom_curve"
+    bl_label = "Reset Custom Curve"
+    bl_description = "Reset the editable response curve to a linear ramp (then reapply Custom to bake UVs)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        reset_custom_curve(context.scene.gradient_mapper)
+        context.scene.gradient_mapper.show_custom_curve = True
+        self.report({'INFO'}, "Custom curve reset. Reapply Custom to selected faces.")
         return {'FINISHED'}
 
 BRIGHTNESS_ACTIONS=[('UP10','Lighten 10%'),('UP1','Lighten 1%'),('DOWN1','Darken 1%'),('DOWN10','Darken 10%')]
@@ -1025,11 +1132,23 @@ class GM_PT_Panel(bpy.types.Panel):
         box.label(text="Apply Material")
         col=box.column(align=True)
         col.enabled=context.mode=='EDIT_MESH' and bool(s.image)
-        for a,b in zip(PROFILES[0:6:2],PROFILES[1:6:2]):
+        for a,b in zip(PROFILES[0:8:2],PROFILES[1:8:2]):
             row=col.row(align=True)
             for p in (a,b):
                 row.operator("gm.apply_material",text=p).profile=p
         col.operator("gm.apply_material",text="Solid Shaded").profile="Solid Shaded"
+        col.operator("gm.apply_material",text="Custom",icon='FCURVE').profile="Custom"
+        # The curve is only created by the Custom or Reset operator, never by
+        # drawing the panel. Editing it requires another click of Custom to
+        # bake UVs (nothing remains procedural at game runtime).
+        if fold(box,s,"show_custom_curve","Custom Response Curve"):
+            node=custom_curve_node(s, create=False)
+            if node is not None:
+                box.template_curve_mapping(node,"mapping",type='NONE')
+                box.operator("gm.reset_custom_curve",text="Reset Curve to Linear",icon='LOOP_BACK')
+                box.label(text="Edit curve, then click Custom to apply")
+            else:
+                box.label(text="Click Custom to create an editable curve")
         if context.mode!='EDIT_MESH':
             box.label(text="Enter Edit Mode and select faces",icon='INFO')
         box=layout.box()
@@ -1070,7 +1189,7 @@ class GM_PT_Panel(bpy.types.Panel):
             layout.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
-         GM_OT_Apply, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
+         GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
 
 ADDON_KEYMAPS = []
 
