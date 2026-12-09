@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 0),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 1),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -707,14 +707,78 @@ def ao_layers(bm):
     ints, floats=bm.loops.layers.int,bm.loops.layers.float
     return ints.get(MODE) or ints.new(MODE), floats.get(DELTA) or floats.new(DELTA)
 
-def material_slot(obj, mat):
-    for i,m in enumerate(obj.data.materials):
-        if m==mat:
-            return i
-    if len(obj.data.materials)==0:
-        obj.data.materials.append(None)
-    obj.data.materials.append(mat)
-    return len(obj.data.materials)-1
+def material_slot(obj, mat, bm, selected_faces):
+    """Put the gradient material in Blender's *first* slot (index 0).
+
+    Remap existing faces when swapping slots so that unselected faces keep
+    their previous materials. Meshes with no slots need a blank fallback slot
+    for unselected faces: otherwise inserting a material into slot 0 would
+    inadvertently colour every face on the object.
+    """
+    slots = obj.data.materials
+    if not slots:
+        slots.append(mat)
+        if len(selected_faces) < len(bm.faces):
+            slots.append(None)
+            for face in bm.faces:
+                face.material_index = 1
+        return 0
+    if slots[0] == mat:
+        return 0
+
+    # If a previous version appended the gradient to slot 1 (or later), move
+    # that existing slot to the front instead of creating another material.
+    existing = next((i for i, material in enumerate(slots)
+                     if i > 0 and material == mat), None)
+    if existing is None:
+        slots.append(mat)
+        existing = len(slots) - 1
+    first = slots[0]
+    slots[0] = mat
+    slots[existing] = first
+    for face in bm.faces:
+        if face.material_index == 0:
+            face.material_index = existing
+        elif face.material_index == existing:
+            face.material_index = 0
+    return 0
+
+
+def assign_material_to_selection(context):
+    """Bind the atlas material to selected faces without rebaking mapped UVs."""
+    s = context.scene.gradient_mapper
+    if s.image is None:
+        raise ValueError("Generate or load a gradient map first.")
+    selected = list(targets(context))
+    if not selected:
+        raise ValueError("Select mesh faces in Edit Mode.")
+    if s.bands > s.image.size[0]:
+        raise ValueError("Band count exceeds image width.")
+    mat = shared_material(s.image, s.uv_boundary)
+    count = 0
+    for obj, bm, faces in selected:
+        uv = uv_layer(bm, True)
+        modes, deltas = ao_layers(bm)
+        u_local, u_mode = x_layers(bm)
+        slot = material_slot(obj, mat, bm, faces)
+        for face in faces:
+            face.material_index = slot
+            # Fresh faces start with the chosen band's midtone; existing
+            # gradient-mapped faces retain their current U, V, and AO.
+            for loop in face.loops:
+                if not loop[modes]:
+                    loop[uv].uv = (u_center(s.index, s.bands), s.solid_value)
+                    loop[u_local] = .5
+                    loop[u_mode] = X_MODES['ZERO']
+                    loop[modes] = 2  # Flat sample until a profile is applied.
+                    loop[deltas] = 0.0
+            count += 1
+        update_mesh(obj)
+        gradient_uv = obj.data.uv_layers.get(UV_NAME)
+        if gradient_uv is not None:
+            obj.data.uv_layers.active = gradient_uv
+            gradient_uv.active_render = True
+    return count
 
 def update_mesh(obj):
     bmesh.update_edit_mesh(obj.data,loop_triangles=False,destructive=False)
@@ -769,7 +833,7 @@ def apply_profile(context, profile):
         uv=uv_layer(bm,True)
         modes,deltas=ao_layers(bm)
         u_local_layer,u_mode_layer=x_layers(bm)
-        slot=material_slot(obj,mat) if mat else None
+        slot=material_slot(obj,mat,bm,faces) if mat else None
         normal_matrix=obj.matrix_world.to_3x3().inverted_safe().transposed()
         solid=profile=="Solid Shaded"
         trees=occluders(context,obj,s,cache) if s.ao_enabled and not solid else []
@@ -1070,6 +1134,23 @@ class EditOperator:
     def poll(cls,context):
         return context.mode=='EDIT_MESH'
 
+class GM_OT_AssignMaterial(EditOperator, bpy.types.Operator):
+    bl_idname = "gm.assign_material_selected"
+    bl_label = "Assign Material to Selected"
+    bl_description = ("Put the shared Gradient Mapper material in the first material "
+                      "slot and assign it to selected faces without replacing mapped UVs")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            count = assign_material_to_selection(context)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Assigned Gradient Mapper material to {count} selected faces (slot 1)")
+        return {'FINISHED'}
+
+
 class GM_OT_Apply(EditOperator,bpy.types.Operator):
     bl_idname="gm.apply_material"
     bl_label="Apply Gradient Material"
@@ -1272,6 +1353,7 @@ class GM_PT_Panel(bpy.types.Panel):
         box.label(text="Apply Material")
         col=box.column(align=True)
         col.enabled=context.mode=='EDIT_MESH' and bool(s.image)
+        col.operator("gm.assign_material_selected", text="Assign Material to Selected", icon='MATERIAL')
         for a,b in zip(PROFILES[0:8:2],PROFILES[1:8:2]):
             row=col.row(align=True)
             for p in (a,b):
@@ -1328,7 +1410,7 @@ class GM_PT_Panel(bpy.types.Panel):
             box.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
-         GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
+         GM_OT_AssignMaterial, GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
 
 ADDON_KEYMAPS = []
 
