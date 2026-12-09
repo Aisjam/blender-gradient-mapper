@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 4, 0),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 0),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -24,6 +24,8 @@ from mathutils.bvhtree import BVHTree
 UV_NAME = "GradientUV"
 DELTA = "_gm_ao_delta"
 MODE = "_gm_mode"
+U_LOCAL = "_gm_u_local"
+U_MODE = "_gm_u_mode"
 # The former Metallic/Glossy algorithms are preserved as Folded Metal and
 # Soft Highlight, after Brushed and Toon. Metallic and Glossy now use sharper,
 # quadratic-response highlights.
@@ -37,6 +39,9 @@ DEFAULTS = (
     ((.36,.25,.005), (1.0,.77,0.0), (1.0,.95,.66)),
 )
 TAU = 2 * math.pi
+SIZES = tuple(8 * (2 ** i) for i in range(7))  # 8, 16, 32, 64, 128, 256, 512
+X_MODES = {'ZERO': 0, 'INDEX': 1, 'ONE': 2}
+
 
 def clamp(v):
     return max(0.0, min(1.0, v))
@@ -125,24 +130,95 @@ def profile_value(profile, h, normal_z, height_mix, repeats=1.5, phase=.12,
         return (.17,.5,.86)[min(2,int(t*3))]
     return .65
 
+# UI-only thumbnails. They are icon previews in memory, not additional atlas
+# textures/materials. Each thumbnail shares a column with its numbered index
+# button, so they stay aligned as the sidebar is resized.
+_BAND_PREVIEWS = None
+_BAND_PIXELS = {}
+
 def update_preview(image):
-    # Display a single continuous image, horizontally stretched for the N-panel.
-    # No custom GPU draw handlers or external preview files are needed.
-    w,h=image.size
-    if not w or not h or w*h>8_388_608:
-        return
+    """Invalidate stale swatches when an atlas is created/edited/loaded."""
+    global _BAND_PREVIEWS
+    _BAND_PIXELS.clear()
+    if _BAND_PREVIEWS is not None:
+        try:
+            import bpy.utils.previews
+            bpy.utils.previews.remove(_BAND_PREVIEWS)
+        except (RuntimeError, ReferenceError, ValueError):
+            pass
+        _BAND_PREVIEWS = None
+
+
+def band_icon(image, band, bands):
+    """Return a per-band vertical-ramp icon from the *same* atlas image.
+
+    Blender's normal image preview cannot be stretched independently on X/Y.
+    This displays one swatch per band and its matching index button in the
+    same UI column, avoiding the misalignment of a centred full-image icon.
+    """
+    global _BAND_PREVIEWS
+    if image is None or bands < 1:
+        return 0
     try:
         import numpy as np
-        pixels=np.empty(w*h*4,dtype=np.float32)
-        image.pixels.foreach_get(pixels)
-        pixels=pixels.reshape(h,w,4)
-        xs=np.linspace(0,w-1,128).astype(int)
-        ys=np.linspace(0,h-1,64).astype(int)
-        preview=image.preview_ensure()
-        preview.image_size=(128,64)
-        preview.image_pixels_float=pixels[ys[:,None],xs[None,:]].ravel()
-    except (RuntimeError,ValueError,AttributeError):
-        pass
+        import bpy.utils.previews
+        if _BAND_PREVIEWS is None:
+            _BAND_PREVIEWS = bpy.utils.previews.new()
+        w, h = image.size
+        if w < 1 or h < 1 or w * h > 8_388_608:
+            return 0
+        key = f'{image.as_pointer()}_{bands}_{band}'
+        if key not in _BAND_PREVIEWS:
+            pixel_key = (image.as_pointer(), w, h)
+            pixels = _BAND_PIXELS.get(pixel_key)
+            if pixels is None:
+                pixels = np.empty(w * h * 4, dtype=np.float32)
+                image.pixels.foreach_get(pixels)
+                pixels = pixels.reshape(h, w, 4)
+                _BAND_PIXELS[pixel_key] = pixels
+            # Each icon displays its FULL index cell, stretched to a square.
+            # Imported atlases with horizontal detail are therefore previewed
+            # faithfully rather than sampling only the centre column.
+            x0 = band * w / bands
+            x1 = (band+1) * w / bands
+            xs = np.clip(np.linspace(x0, x1, 64, endpoint=False).astype(np.int32), 0, w-1)
+            ys = np.linspace(0, h-1, 64).astype(np.int32)
+            swatch = pixels[ys[:, None], xs[None, :], :]
+            icon = _BAND_PREVIEWS.new(key)
+            icon.image_size = (64, 64)
+            icon.image_pixels_float = swatch.astype(np.float32).ravel()
+        return _BAND_PREVIEWS[key].icon_id
+    except (RuntimeError, ReferenceError, ValueError, AttributeError, TypeError, ImportError, KeyError):
+        return 0
+
+
+def band_u(index, count, local=0.5, image_width=128):
+    """U strictly within a particular colour band, padded half a texel.
+
+    INDEX uses the entire band width (minus filtering protection), ZERO uses
+    local=0.5, and ONE is handled separately with the full image interval.
+    """
+    count=max(1,int(count))
+    index=max(0,min(int(index),count-1))
+    local=clamp(local)
+    half_texel=min(.49, (0.5 * count) / max(1,image_width))
+    inside=half_texel + local*(1-2*half_texel)
+    return (index+inside) / count
+
+
+def full_u(local, image_width=128):
+    """U spanning the entire image but remaining inside the outer texels."""
+    padding=min(.49, .5/max(1,image_width))
+    return padding + clamp(local)*(1-2*padding)
+
+
+def remap_band_u(old_u, local, target_index, bands, image_width, mode):
+    """Reindex a mapped corner without destroying its X variation."""
+    if mode == X_MODES['ONE']:
+        return old_u  # Full-atlas mode is not a particular index.
+    if mode == X_MODES['INDEX']:
+        return band_u(target_index, bands, local, image_width)
+    return band_u(target_index, bands, .5, image_width)
 
 def image_changed(s, context):
     if not s.image:
@@ -150,10 +226,12 @@ def image_changed(s, context):
     parsed = parse_suffix(Path(s.image.filepath).name) or parse_suffix(s.image.name)
     if parsed:
         h, n = parsed
-        if 1 <= h <= 4096 and 1 <= n <= 256:
-            s.resolution, s.bands = h, n
-    elif s.image.size[1]:
-        s.resolution = min(4096, s.image.size[1])
+        if 1 <= n <= 256:
+            s.bands = n
+        if h in SIZES:
+            s.resolution = str(h)
+    elif s.image.size[1] in SIZES:
+        s.resolution = str(s.image.size[1])
     s.index = min(s.index, s.bands-1)
     s.band_page = s.index // 8
     update_preview(s.image)
@@ -176,8 +254,9 @@ class GM_Settings(bpy.types.PropertyGroup):
     bands: IntProperty(name="Band count", default=4, min=1, max=256, update=bands_changed)
     index: IntProperty(name="Index", default=0, min=0, max=255, update=index_changed)
     band_page: IntProperty(name="Band page", default=0, min=0, max=31)
-    resolution: IntProperty(name="Gradient height", default=128, min=1, max=4096)
-    band_width: IntProperty(name="Pixels per band", default=8, min=2, max=32)
+    resolution: EnumProperty(name="Gradient Size", description="Generated image dimensions (square, in pixels)",
+        items=[(str(size), f"{size} × {size}", f"Generate a {size} × {size} pixel gradient atlas") for size in SIZES],
+        default='128')
     map_name: StringProperty(name="Map name", default="Gradient_Map")
     colors: CollectionProperty(type=GM_Color)
     bounds: EnumProperty(name="Bounds", items=[
@@ -193,6 +272,11 @@ class GM_Settings(bpy.types.PropertyGroup):
         ('LOCAL_Z','Object Local Z','Project along local Z regardless of object rotation'),
         ('RADIAL','Radial (XY)','Project by distance from the selected region center in world XY')
     ], default='TOP_DOWN')
+    x_scale: EnumProperty(name="X Scale", items=[
+        ('ZERO','Zero','All selected U values sit at the selected band centre'),
+        ('INDEX','Index','Use the full width of the selected colour band, inset by half a texel'),
+        ('ONE','One','Map U across the entire image (0–1); band index does not constrain U')],
+        default='ZERO')
     height_mix: FloatProperty(name="Height influence", default=.75, min=0,max=1, subtype='FACTOR')
     repeats: FloatProperty(name="Metal folds", default=1.5,min=.5,max=6)
     phase: FloatProperty(name="Metal phase", default=.12,min=0,max=2)
@@ -202,7 +286,8 @@ class GM_Settings(bpy.types.PropertyGroup):
         ('REPEAT','Repeat','Let V extend past 0–1 and repeat the texture vertically'),
         ('MIRROR','Mirror','Let V extend past 0–1 and mirror the texture at each edge')],
         default='CLAMP', update=lambda self, context: update_uv_boundary(self, context))
-    ao_enabled: BoolProperty(name="Apply AO", default=True)
+    ao_enabled: BoolProperty(name="Ambient Occlusion", default=False,
+                             description="Enable raycast AO and reveal its settings")
     ao_strength: FloatProperty(name="Strength", default=.35,min=0,max=1, subtype='FACTOR')
     ao_distance: FloatProperty(name="Ray distance", default=.25,min=.00001, subtype='DISTANCE')
     rays: IntProperty(name="Samples", default=32,min=4,max=256)
@@ -284,17 +369,26 @@ def ensure_colors(s):
             c.highlight = colorsys.hsv_to_rgb(hue,.32,1)
 
 def create_pixels(s):
+    """Create a square atlas; each of N bands occupies 1/N of the width."""
     ensure_colors(s)
-    width, height = s.bands*s.band_width, s.resolution
-    if width*height > 8_388_608:
-        raise ValueError("Map exceeds 8 million pixels; reduce height, bands or band width.")
+    width = height = int(s.resolution)
+    if s.bands > width:
+        raise ValueError("Band count cannot exceed atlas width; select a larger Gradient Size.")
+    if width * height > 8_388_608:
+        raise ValueError("Map exceeds 8 million pixels; reduce resolution.")
     pixels = array('f')
+    # Band boundaries are integer pixel columns, even if bands don't divide
+    # evenly into image width. Every pixel belongs to precisely one band.
+    index_for_x = [min(s.bands-1, (x * s.bands)//width) for x in range(width)]
+    colors = list(s.colors)[:s.bands]
     for y in range(height):
         t = y / max(1,height-1)
-        for c in list(s.colors)[:s.bands]:
+        row_colors = []
+        for c in colors:
             a,b,k = (c.shadow,c.mid,t*2) if t<=.5 else (c.mid,c.highlight,(t-.5)*2)
-            rgba = [a[j]+(b[j]-a[j])*k for j in range(3)] + [1.]
-            pixels.extend(rgba*s.band_width)
+            row_colors.append(tuple(a[j]+(b[j]-a[j])*k for j in range(3))+(1.0,))
+        for index in index_for_x:
+            pixels.extend(row_colors[index])
     return width,height,pixels
 
 def generate_map(s, reuse=False):
@@ -304,10 +398,16 @@ def generate_map(s, reuse=False):
     image = s.image if reuse and s.image and s.image.get("gm_generated") and tuple(s.image.size)==(width,height) else None
     if image is None:
         image = bpy.data.images.new(name,width=width,height=height,alpha=False)
+    else:
+        # Reusing a now-square atlas can change band count without changing
+        # dimensions; keep its suffix in sync for future reloads.
+        image.name = name
+        image.filepath = ''
     image.pixels.foreach_set(pixels)
     image.update()
     image["gm_generated"] = True
     image["gm_bands"] = s.bands
+    image["gm_square"] = True
     image.pack()
     s.image = image
     update_preview(image)
@@ -405,6 +505,14 @@ def viewport_projection(context):
     if space is None or space.type != 'VIEW_3D' or space.region_3d is None:
         raise ValueError("Screen projection requires a 3D Viewport. Open the N-panel in the view you want to project from.")
     return space.region_3d
+
+def projected_screen_x(region_3d, position):
+    """Perspective-correct screen X, matching the screen Y projection."""
+    clip = region_3d.perspective_matrix @ position.to_4d()
+    if abs(clip.w) < 1e-8:
+        return (region_3d.view_matrix @ position.to_4d()).x
+    return clip.x / clip.w
+
 
 def projected_screen_y(region_3d, position):
     """Perspective-correct viewport Y (clip-space Y divided by W)."""
@@ -573,6 +681,28 @@ def uv_layer(bm, create=False):
                     l[layer].uv=l[old].uv
     return layer or (bm.loops.layers.uv.active if not create else None)
 
+def x_layers(bm):
+    """Per-corner local U and mapping type, retained for band reassignment."""
+    return (bm.loops.layers.float.get(U_LOCAL) or bm.loops.layers.float.new(U_LOCAL),
+            bm.loops.layers.int.get(U_MODE) or bm.loops.layers.int.new(U_MODE))
+
+
+def projected_x_value(vertex, obj, projection, view=None):
+    """Orthogonal horizontal coordinate used for Index/One UV mapping.
+
+    For axial X projections, World Y is lateral. For screen projection the
+    viewport supplies X. For local Z, use local X; other modes use world X.
+    """
+    if projection == 'LOCAL_Z':
+        return vertex.co.x
+    wp = obj.matrix_world @ vertex.co
+    if projection == 'SCREEN':
+        return projected_screen_x(view, wp)
+    if projection == 'WORLD_X':
+        return wp.y
+    return wp.x
+
+
 def ao_layers(bm):
     ints, floats=bm.loops.layers.int,bm.loops.layers.float
     return ints.get(MODE) or ints.new(MODE), floats.get(DELTA) or floats.new(DELTA)
@@ -638,6 +768,7 @@ def apply_profile(context, profile):
     for obj,bm,faces in selected:
         uv=uv_layer(bm,True)
         modes,deltas=ao_layers(bm)
+        u_local_layer,u_mode_layer=x_layers(bm)
         slot=material_slot(obj,mat) if mat else None
         normal_matrix=obj.matrix_world.to_3x3().inverted_safe().transposed()
         solid=profile=="Solid Shaded"
@@ -673,6 +804,10 @@ def apply_profile(context, profile):
                 positions={v:projected_value(v) for v in verts}
                 low, high = min(positions.values()), max(positions.values())
                 span=high-low
+            # Use the same selected-region bounds principle for X as Y.
+            x_positions = {v: projected_x_value(v, obj, s.projection, view) for v in verts}
+            x_low, x_high = min(x_positions.values()), max(x_positions.values())
+            x_span = x_high-x_low
             if s.projection == 'WORLD_X':
                 light_axis = Vector((1,0,0))
             elif s.projection == 'WORLD_Y':
@@ -703,7 +838,16 @@ def apply_profile(context, profile):
                                         s.repeats,s.phase,custom_mapping))
                     occ=0. if solid else values.get(l,0.)
                     v=bounded_uv_y(base*(1-s.ao_strength*occ), s.uv_boundary)
-                    l[uv].uv=(u_center(s.index,s.bands),v)
+                    local_x = clamp((x_positions[l.vert]-x_low)/x_span) if x_span>1e-8 else .5
+                    if s.x_scale == 'ONE':
+                        u = full_u(local_x, s.image.size[0])
+                    elif s.x_scale == 'INDEX':
+                        u = band_u(s.index, s.bands, local_x, s.image.size[0])
+                    else:
+                        u = band_u(s.index, s.bands, .5, s.image.size[0])
+                    l[uv].uv=(u,v)
+                    l[u_local_layer]=local_x
+                    l[u_mode_layer]=X_MODES[s.x_scale]
                     l[modes]=2 if solid else 1
                     l[deltas]=base-v
         update_mesh(obj)
@@ -727,11 +871,15 @@ def adjust_uvs(context, action):
         lo,hi=min(ys),max(ys)
         mode=bm.loops.layers.int.get(MODE)
         delta=bm.loops.layers.float.get(DELTA)
+        x_local=bm.loops.layers.float.get(U_LOCAL)
+        x_mode=bm.loops.layers.int.get(U_MODE)
         def transform(v):
             return adjusted_value(action, v, avg, lo, hi, s.uv_boundary)
         for l in loops:
             if action=='INDEX':
-                l[uv].uv.x=u_center(s.index,s.bands)
+                local = l[x_local] if x_local is not None else .5
+                mode_value = l[x_mode] if x_mode is not None else X_MODES['ZERO']
+                l[uv].uv.x=remap_band_u(l[uv].uv.x,local,s.index,s.bands,s.image.size[0],mode_value)
                 continue
             old=l[uv].uv.y
             new=transform(old)
@@ -861,12 +1009,13 @@ def select_band(context, index):
     if s.bands>s.image.size[0]:
         return 0
     count=0
-    u=u_center(s.index,s.bands)
     for obj,bm,faces in targets(context):
         uv=bm.loops.layers.uv.get(UV_NAME)
         if uv is None:
             continue
         mode=bm.loops.layers.int.get(MODE)
+        x_local=bm.loops.layers.float.get(U_LOCAL)
+        x_mode=bm.loops.layers.int.get(U_MODE)
         touched=0
         for f in faces:
             # Leave unassigned faces alone if the add-on tracks their status.
@@ -875,7 +1024,9 @@ def select_band(context, index):
             if mode is not None and not all(l[mode] for l in f.loops):
                 continue
             for l in f.loops:
-                l[uv].uv.x=u
+                local=l[x_local] if x_local is not None else .5
+                mode_value=l[x_mode] if x_mode is not None else X_MODES['ZERO']
+                l[uv].uv.x=remap_band_u(l[uv].uv.x,local,s.index,s.bands,s.image.size[0],mode_value)
             touched+=1
         if touched:
             update_mesh(obj)
@@ -1071,19 +1222,20 @@ class GM_PT_Panel(bpy.types.Panel):
         row.operator("gm.load_map",text="Load Map",icon='FILE_FOLDER')
         box.operator("gm.generate_preset",text="4-Colour Preset: Grey / Blue / Red / Yellow",icon='COLOR')
         box.template_ID(s,"image")
-        if s.image:
-            # Single continuous image preview; the numbered buttons below
-            # directly choose the corresponding U band.
-            preview=s.image.preview
-            if preview and preview.icon_id:
-                box.template_icon(icon_value=preview.icon_id,scale=7)
+        # Every swatch and its matching index button share a column. The
+        # combined image preview was centred and didn't line up with indexes.
         page=min(s.band_page,(s.bands-1)//8)
         start=page*8
         end=min(start+8,s.bands)
         row=box.row(align=True)
-        row.scale_y=1.15
+        count=end-start
         for i in range(start,end):
-            row.operator("gm.select_band",text=str(i),depress=(i==s.index)).index=i
+            col=row.column(align=True)
+            if s.image:
+                icon=band_icon(s.image,i,s.bands)
+                if icon:
+                    col.template_icon(icon_value=icon, scale=2.4 if count<=4 else 1.2)
+            col.operator("gm.select_band",text=str(i),depress=(i==s.index)).index=i
         if s.bands>8:
             row=box.row(align=True)
             prev=row.row(align=True); prev.enabled=page>0
@@ -1095,13 +1247,12 @@ class GM_PT_Panel(bpy.types.Panel):
         if s.image:
             box.label(text=f"Image: {s.image.size[0]} × {s.image.size[1]} px")
             box.operator("gm.save_map",icon='EXPORT')
-        box.prop(s,"resolution")
+        box.prop(s,"resolution",text="Gradient Size")
         box.prop(s,"bands")
         if s.image and s.bands>s.image.size[0]:
             box.label(text="More bands than pixels",icon='ERROR')
         if fold(box,s,"show_colors","Edit Gradient Colors"):
             box.prop(s,"map_name")
-            box.prop(s,"band_width")
             if s.colors and s.index<len(s.colors):
                 c=s.colors[s.index]
                 box.prop(c,"shadow")
@@ -1115,19 +1266,8 @@ class GM_PT_Panel(bpy.types.Panel):
         box.label(text="Projection")
         box.prop(s,"bounds")
         box.prop(s,"projection",text="Type")
-        if s.projection=='SCREEN':
-            box.label(text="Uses current 3D viewport",icon='VIEW_CAMERA')
-        elif s.projection=='TOPO_FLOW':
-            box.label(text="Follows selected mesh edges",icon='MOD_CURVE')
-            box.label(text="Flip Y to reverse flow")
-        elif s.projection=='RADIAL':
-            box.label(text="Distance from selection centre")
-        elif s.projection=='LOCAL_Z':
-            box.label(text="Object's local upward direction")
-        elif s.projection in {'WORLD_X','WORLD_Y'}:
-            box.label(text="World-axis gradient and lighting")
-        else:
-            box.label(text="World lighting: +Z")
+        box.prop(s,"uv_boundary",text="UV")
+        box.prop(s,"x_scale",text="X Scale")
         box=layout.box()
         box.label(text="Apply Material")
         col=box.column(align=True)
@@ -1164,13 +1304,11 @@ class GM_PT_Panel(bpy.types.Panel):
             right.operator("gm.adjust_uv",text=name).action=key
         col.operator("gm.adjust_uv",text="Flip Y").action='FLIP'
         col.operator('gm.scroll_adjust',text='Scroll Adjust  (Ctrl+Alt+W)',icon='EVENT_W')
-        box.prop(s, 'uv_boundary', text='UV Y Boundary')
-        if s.uv_boundary != 'CLAMP':
-            box.label(text='V can go beyond 0–1',icon='INFO')
-            box.label(text='Repeat may create a hard seam')
+        # AO and Advanced Settings are sibling sections, not nested.
+        # The AO checkbox is simultaneously its enable and expand control.
         box=layout.box()
-        if fold(box,s,"show_ao","Ambient Occlusion"):
-            box.prop(s,"ao_enabled")
+        box.prop(s,"ao_enabled",text="Ambient Occlusion")
+        if s.ao_enabled:
             box.prop(s,"ao_strength")
             box.prop(s,"ao_distance")
             box.prop(s,"rays")
@@ -1180,13 +1318,14 @@ class GM_PT_Panel(bpy.types.Panel):
             box.prop(s,"smoothing")
             box.prop(s,"bias")
             box.operator("gm.recalculate_ao")
-        if fold(layout,s,"show_advanced","Advanced Settings"):
-            layout.prop(s,"height_mix")
-            layout.prop(s,"solid_value")
-            layout.prop(s,"repeats")
-            layout.prop(s,"phase")
-            layout.prop(s,"assign_material")
-            layout.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
+        box=layout.box()
+        if fold(box,s,"show_advanced","Advanced Settings"):
+            box.prop(s,"height_mix")
+            box.prop(s,"solid_value")
+            box.prop(s,"repeats")
+            box.prop(s,"phase")
+            box.prop(s,"assign_material")
+            box.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
          GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
@@ -1210,6 +1349,15 @@ def unregister():
     for km,kmi in ADDON_KEYMAPS:
         km.keymap_items.remove(kmi)
     ADDON_KEYMAPS.clear()
+    global _BAND_PREVIEWS
+    if _BAND_PREVIEWS is not None:
+        try:
+            import bpy.utils.previews
+            bpy.utils.previews.remove(_BAND_PREVIEWS)
+        except (RuntimeError, ReferenceError, ValueError):
+            pass
+        _BAND_PREVIEWS = None
+    _BAND_PIXELS.clear()
     del bpy.types.Scene.gradient_mapper
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
