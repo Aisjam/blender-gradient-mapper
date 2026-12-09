@@ -95,6 +95,26 @@ assert all(abs(l[uv].uv.x-.875)<1e-6 for l in f.loops)
 for p in gm.PROFILES:
     assert bpy.ops.gm.apply_material(profile=p)=={'FINISHED'}
     assert all(0<=v<=1 for v in ys())
+# Custom creates an editable, persistent native CurveMapping in a node tree.
+assert s.show_custom_curve
+node=gm.custom_curve_node(s)
+assert node and node.bl_idname == 'ShaderNodeFloatCurve'
+assert len(node.mapping.curves[0].points) >= 4
+mapping=node.mapping
+initial=gm.profile_value('Custom',.5,1,1,custom_mapping=mapping)
+# Adding a control point changes the profile's evaluation, and subsequent
+# clicks of Custom rebake the modified curve into the selected UV layer.
+assert bpy.ops.gm.reset_custom_curve()=={'FINISHED'}
+assert len(mapping.curves[0].points)==2
+linear=gm.profile_value('Custom',.5,1,1,custom_mapping=mapping)
+assert abs(linear-.5)<.02,linear
+mapping.curves[0].points.new(.5,.95)
+mapping.update()
+new=gm.profile_value('Custom',.5,1,1,custom_mapping=mapping)
+assert new > linear+.25,(new,linear)
+assert bpy.ops.gm.apply_material(profile='Custom')=={'FINISHED'}
+assert s.custom_curve_tree is not None
+assert bpy.ops.gm.apply_material(profile='Solid Shaded')=={'FINISHED'}
 assert close(ys(),[s.solid_value]*len(ys()))
 assert len([m for m in bpy.data.materials if m.get('gm_material')])==1
 # actual occlusion: scene cover just above an upward facing square
