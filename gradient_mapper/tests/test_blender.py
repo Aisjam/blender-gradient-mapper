@@ -1,0 +1,157 @@
+import sys, pathlib, math, tempfile
+import bpy, bmesh
+from mathutils import Vector
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2]))
+import gradient_mapper as gm
+gm.register()
+s=bpy.context.scene.gradient_mapper
+assert gm.parse_suffix("Chronolith_128x8.png")== (128,8)
+assert gm.parse_suffix("Chronolith_128x8.png.001")== (128,8)
+assert bpy.ops.gm.generate_map()=={'FINISHED'}
+im=s.image
+assert tuple(im.size)==(32,128)
+assert im.packed_file
+assert s.bands==4
+path=str(pathlib.Path(tempfile.mkdtemp())/"Test_128x4.png")
+assert bpy.ops.gm.save_map(filepath=path)=={'FINISHED'}
+assert pathlib.Path(path).exists()
+assert bpy.ops.gm.load_map(filepath=path)=={'FINISHED'}
+assert s.bands==4 and s.resolution==128
+s.image=im
+obj=bpy.context.object
+bpy.ops.object.mode_set(mode='EDIT')
+bm=bmesh.from_edit_mesh(obj.data)
+bm.faces.ensure_lookup_table()
+for f in bm.faces: f.select_set(False)
+bm.select_flush_mode()
+# select only one vertical face
+f=next(f for f in bm.faces if abs(f.normal.z)<.01)
+f.select_set(True)
+other=next(f2 for f2 in bm.faces if not f2.select)
+old_uv=bm.loops.layers.uv.active
+before=[tuple(l[old_uv].uv) for l in other.loops]
+selected_before=[tuple(l[old_uv].uv) for l in f.loops]
+# Picking before assignment stages the index, without touching any existing UVs.
+assert bpy.ops.gm.select_band(index=2)=={'FINISHED'}
+assert s.index==2 and s.band_page==0
+assert [tuple(l[old_uv].uv) for l in f.loops]==selected_before
+assert bm.loops.layers.uv.get(gm.UV_NAME) is None
+s.ao_enabled=False
+assert bpy.ops.gm.apply_material(profile="Diffuse")=={'FINISHED'}
+bm=bmesh.from_edit_mesh(obj.data)
+uv=bm.loops.layers.uv.get(gm.UV_NAME)
+assert uv
+assert all(abs(l[uv].uv.x-.625)<1e-6 for l in f.loops)
+assert [tuple(l[old_uv].uv) for l in other.loops]==before
+assert [tuple(l[uv].uv) for l in other.loops]==before
+assert other.material_index==0
+assert f.material_index!=0
+def ys():return [l[uv].uv.y for l in f.loops]
+def close(a,b):return all(abs(x-y)<1e-5 for x,y in zip(a,b))
+a=ys()
+assert bpy.ops.gm.adjust_uv(action='UP10')=={'FINISHED'}
+assert close(ys(),[min(1,v+.1) for v in a])
+a=ys()
+assert bpy.ops.gm.adjust_uv(action='DOWN1')=={'FINISHED'}
+assert close(ys(),[max(0,v-.01) for v in a])
+a=ys()
+assert bpy.ops.gm.adjust_uv(action='FLIP')=={'FINISHED'}
+assert close(ys(),[1-v for v in a])
+# Test all four contrast steps about the selected UV mean, including clipping.
+for action,factor in [('CONTRAST_UP10',1.10),('CONTRAST_UP1',1.01),
+                      ('CONTRAST_DOWN1',.99),('CONTRAST_DOWN10',.90)]:
+    a=ys(); avg=sum(a)/len(a)
+    xs=[l[uv].uv.x for l in f.loops]
+    assert bpy.ops.gm.adjust_uv(action=action)=={'FINISHED'}
+    assert close(ys(),[gm.clamp(avg+(v-avg)*factor) for v in a])
+    assert close([l[uv].uv.x for l in f.loops],xs)
+    assert [tuple(l[uv].uv) for l in other.loops]==before
+# Direct band selection reassigns U, not V, on mapped faces only.
+other.select_set(True)
+a=ys()
+assert bpy.ops.gm.select_band(index=1)=={'FINISHED'}
+assert s.index==1
+other.select_set(False)
+assert [tuple(l[uv].uv) for l in other.loops]==before
+assert close(ys(),a)
+assert all(abs(l[uv].uv.x-.375)<1e-6 for l in f.loops)
+a=ys();avg=sum(a)/len(a)
+assert bpy.ops.gm.adjust_uv(action='FLAT')=={'FINISHED'}
+assert close(ys(),[avg]*len(a))
+# Legacy index operator remains available for scripted workflows.
+s.index=3
+assert bpy.ops.gm.adjust_uv(action='INDEX')=={'FINISHED'}
+assert all(abs(l[uv].uv.x-.875)<1e-6 for l in f.loops)
+for p in gm.PROFILES:
+    assert bpy.ops.gm.apply_material(profile=p)=={'FINISHED'}
+    assert all(0<=v<=1 for v in ys())
+assert close(ys(),[s.solid_value]*len(ys()))
+assert len([m for m in bpy.data.materials if m.get('gm_material')])==1
+# actual occlusion: scene cover just above an upward facing square
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.select_all(action='DESELECT')
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=3,y_subdivisions=3,size=1,location=(0,0,4))
+floor=bpy.context.object
+bpy.ops.mesh.primitive_plane_add(size=3,location=(0,0,4.1))
+cover=bpy.context.object
+bpy.ops.object.select_all(action='DESELECT')
+floor.select_set(True); bpy.context.view_layer.objects.active=floor
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='SELECT')
+s.ao_enabled=False
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+bm=bmesh.from_edit_mesh(floor.data)
+uv=bm.loops.layers.uv.get(gm.UV_NAME)
+def floor_values(): return [l[uv].uv.y for f in bm.faces for l in f.loops]
+base=floor_values()
+s.ao_enabled=True; s.scene_ao=True; s.ao_distance=.5; s.ao_strength=.6
+assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
+dark=floor_values()
+assert max(dark)<min(base)-.05, (base,dark)
+assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
+assert close(floor_values(),dark)
+s.ao_enabled=False
+assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
+assert close(floor_values(),base)
+bpy.ops.object.mode_set(mode='OBJECT')
+# Two detached quads at different absolute heights, in one mesh.
+mesh=bpy.data.meshes.new("Floating regions")
+mesh.from_pydata([(0,0,0),(1,0,0),(1,0,1),(0,0,1),
+                  (0,0,10),(1,0,10),(1,0,11),(0,0,11)],[],[(0,1,2,3),(4,5,6,7)])
+float_obj=bpy.data.objects.new("Floating regions",mesh)
+bpy.context.collection.objects.link(float_obj)
+bpy.ops.object.select_all(action='DESELECT')
+float_obj.select_set(True); bpy.context.view_layer.objects.active=float_obj
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='SELECT')
+s.height_mix=1.; s.bounds='ISLANDS'
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+bm=bmesh.from_edit_mesh(mesh)
+uv=bm.loops.layers.uv.get(gm.UV_NAME)
+for f in bm.faces:
+    assert close(sorted(l[uv].uv.y for l in f.loops),[0,0,1,1])
+s.bounds='SELECTION'
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+bm.faces.ensure_lookup_table()
+assert max(l[uv].uv.y for l in bm.faces[0].loops)<.1
+assert min(l[uv].uv.y for l in bm.faces[1].loops)>.9
+# Selecting only the floating top piece gives it full tonal range.
+bpy.ops.mesh.select_all(action='DESELECT')
+bm.faces[1].select_set(True)
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+assert close(sorted(l[uv].uv.y for l in bm.faces[1].loops),[0,0,1,1])
+bpy.ops.object.mode_set(mode='OBJECT')
+# Page navigation never changes the selected band or geometry.
+s.bands=24
+prior=s.index
+s.band_page=0
+assert bpy.ops.gm.band_page(direction=1)=={'FINISHED'}
+assert s.band_page==1 and s.index==prior
+assert bpy.ops.gm.band_page(direction=1)=={'FINISHED'}
+assert s.band_page==2 and s.index==prior
+assert bpy.ops.gm.select_band(index=20)=={'FINISHED'}
+assert s.index==20 and s.band_page==2
+s.bands=4
+assert s.index==3 and s.band_page==0
+gm.unregister()
+print("ALL TESTS PASSED")
