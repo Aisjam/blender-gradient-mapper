@@ -199,5 +199,35 @@ assert bpy.ops.gm.select_band(index=20)=={'FINISHED'}
 assert s.index==20 and s.band_page==2
 s.bands=4
 assert s.index==3 and s.band_page==0
+# v0.3.0: additional axes, wrap modes, repeated out-of-range UVs.
+s.image=im; s.bands=4; s.index=0; s.height_mix=1.; s.ao_enabled=False
+s.uv_boundary='REPEAT'; s.projection='WORLD_X'
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='SELECT')
+assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+bm=bmesh.from_edit_mesh(mesh)
+uv=bm.loops.layers.uv.get(gm.UV_NAME)
+selected=[l for f in bm.faces for l in f.loops]
+assert min(l[uv].uv.y for l in selected)<.05
+assert max(l[uv].uv.y for l in selected)>.95
+mat=sleeve.data.materials[bm.faces[0].material_index]
+tex=mat.node_tree.nodes.get('Gradient Map')
+assert tex.extension=='REPEAT'
+assert bpy.ops.gm.adjust_uv(action='UP10')=={'FINISHED'}
+assert max(l[uv].uv.y for l in selected)>1.05
+prior=[l[uv].uv.y for l in selected]
+assert bpy.ops.gm.adjust_uv(action='CONTRAST_UP10')=={'FINISHED'}
+assert max(l[uv].uv.y for l in selected)>max(prior)
+s.uv_boundary='MIRROR'
+assert tex.extension=='MIRROR'
+s.uv_boundary='CLAMP'
+assert tex.extension=='EXTEND'
+assert bpy.ops.gm.adjust_uv(action='UP10')=={'FINISHED'}
+assert all(0<=l[uv].uv.y<=1 for l in selected)
+for projected in ('WORLD_Y','LOCAL_Z','RADIAL'):
+    s.projection=projected
+    assert bpy.ops.gm.apply_material(profile='Diffuse')=={'FINISHED'}
+    assert all(0<=l[uv].uv.y<=1 for l in selected)
+bpy.ops.object.mode_set(mode='OBJECT')
 gm.unregister()
 print("ALL TESTS PASSED")
