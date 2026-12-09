@@ -231,3 +231,22 @@ assert (f0.material_index, f1.material_index) == (0, 1)
 assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
 assert len(obj.data.materials) == 2
 print('Material slot remapping tests passed')
+
+# v0.5.2: AO amplification is nonlinear but monotonic, with exact endpoints.
+ao_funcs = [n for n in ast.parse(SOURCE.read_text()).body
+            if isinstance(n, ast.FunctionDef) and n.name in
+            {'clamp', 'bounded_uv_y', 'boosted_occlusion', 'shade_ao_uv'}]
+ao_ns={'math': math}
+exec(compile(ast.Module(body=ao_funcs,type_ignores=[]), str(SOURCE), 'exec'), ao_ns)
+bo=ao_ns['boosted_occlusion']; shade=ao_ns['shade_ao_uv']
+assert bo(0,12)==0 and bo(1,12)==1
+for raw in (0.001,0.01,0.03,0.08,0.2,0.65):
+    assert abs(bo(raw,1)-raw)<1e-9
+    assert raw < bo(raw,12) < bo(raw,64) <= 1
+    assert shade(.8,raw,1,12,'CLAMP') < shade(.8,raw,1,1,'CLAMP')
+    assert shade(.8,raw,.5,12,'CLAMP') > shade(.8,raw,1,12,'CLAMP')
+assert shade(.65,0,1,64,'CLAMP') == .65
+assert shade(.65,1,1,64,'CLAMP') == 0
+assert abs(shade(.65,.05,1,12,'CLAMP') - .65*(.95**12))<1e-7
+assert shade(2.2,.05,1,12,'REPEAT') > shade(2.2,.05,1,12,'CLAMP')
+print('AO Boost amplification, backwards compatibility and bounds tests passed')
