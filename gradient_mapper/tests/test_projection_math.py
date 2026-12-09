@@ -187,3 +187,47 @@ for x in range(128):
     pixel=(h//2*w+x)*4
     assert abs(pixels[pixel]-((x*3)//128)/8)<1e-7,(x,pixels[pixel])
 print('Square atlas size and band-pixel tests passed')
+
+# v0.5.1: isolate the pure material slot swap logic with lightweight stubs.
+from types import SimpleNamespace as Namespace
+names = {'material_slot'}
+funcs = [n for n in ast.parse(SOURCE.read_text()).body
+         if isinstance(n, ast.FunctionDef) and n.name in names]
+slot_ns = {}
+exec(compile(ast.Module(body=funcs, type_ignores=[]), str(SOURCE), 'exec'), slot_ns)
+slot = slot_ns['material_slot']
+class Face:
+    def __init__(self, i=0): self.material_index = i
+class MeshMaterials(list): pass
+class MeshData:
+    def __init__(self, materials): self.materials = MeshMaterials(materials)
+class Obj:
+    def __init__(self, materials): self.data = MeshData(materials)
+gradient = object(); original = object()
+# New mesh, all faces selected: one slot only.
+f0, f1 = Face(), Face()
+obj = Obj([])
+assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0, f1]) == 0
+assert obj.data.materials == [gradient]
+# New mesh, subset selected: blank fallback keeps unselected faces unchanged.
+f0, f1 = Face(), Face()
+obj = Obj([])
+assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
+assert obj.data.materials == [gradient, None]
+assert (f0.material_index, f1.material_index) == (1, 1)
+f0.material_index = 0  # caller now assigns selected face to first slot
+# Mesh with another material in first slot: swap existing assignments.
+f0, f1 = Face(), Face()
+obj = Obj([original])
+assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
+assert obj.data.materials == [gradient, original]
+assert (f0.material_index, f1.material_index) == (1, 1)
+# Old v0.5.0 material in second slot: reuse it, do not duplicate.
+f0, f1 = Face(1), Face(0)
+obj = Obj([None, gradient])
+assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
+assert obj.data.materials == [gradient, None]
+assert (f0.material_index, f1.material_index) == (0, 1)
+assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
+assert len(obj.data.materials) == 2
+print('Material slot remapping tests passed')
