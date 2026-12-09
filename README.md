@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.1
+# Gradient Mapper — v0.5.2
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -63,7 +63,7 @@ verified.
   additional lighting.
 
 
-## Assign Material to Selected (v0.5.1)
+## Assign Material to Selected (v0.5.2)
 
 In Edit Mode, select mesh faces, then click **Apply Material → Assign Material to Selected**.
 This assigns the gradient atlas material to those faces using **Blender material slot 1
@@ -178,7 +178,7 @@ layer is set active and render-active for export. UV tools use GradientUV when
 present, otherwise the active UV map.
 
 
-### X Scale (v0.5.1)
+### X Scale (v0.5.2)
 
 The **fourth dropdown** in Projection is **X Scale**, directly below **UV**.
 It controls horizontal UV positions; the projection and material-profile
@@ -201,7 +201,7 @@ The add-on stores each corner's local X value separately, allowing later index
 changes without flattening its U spread. X Scale takes effect when a material
 button is clicked; setting the dropdown alone does not reproject existing UVs.
 
-### UV wrapping (v0.5.1 panel placement)
+### UV wrapping (v0.5.2 panel placement)
 
 The dropdown below Projection Type is simply **UV**, with Clamp, Repeat and
 Mirror choices. It was formerly called UV Y Boundary in the UV Adjustments
@@ -244,7 +244,7 @@ Scrolling up brightens/increases contrast; down darkens/decreases contrast.
 **Outside this temporary mode**, wheel zoom works normally. The keyboard
 shortcut can be remapped in Blender's Keymap preferences (add-on keymap, Mesh).
 
-## UV Boundary mode (v0.3.0, relocated in v0.5.1)
+## UV Boundary mode (v0.3.0, relocated in v0.5.2)
 
 The **UV** dropdown in Projection offers:
 
@@ -278,8 +278,22 @@ AO for newly applied materials. Recalculate AO can be used while enabled to
 rebake selected faces without stacking previous AO offsets.
 
 Uses deterministic cosine-weighted BVH hemisphere raycasts in world space.
-Default strength .35, radius .25 Blender units, 32 samples, normal bias .0001,
-distance falloff and two smoothing passes. Self occlusion includes the edited
+Default strength .35, **Boost 12**, radius .25 Blender units, 32 samples,
+normal bias .0001, distance falloff and two smoothing passes.
+
+**AO Boost (v0.5.2)** makes subtle contact shadows significantly more visible.
+The old calculation only multiplied the raw blocked-ray fraction, so even
+Strength = 100% could appear almost unchanged when few rays hit another mesh.
+Boost applies a nonlinear gain: `effective_AO = 1 - (1 - raw_AO)^Boost`.
+Boost 1 reproduces the former behaviour; 12 is the new default; values 24–64
+make small contacts dramatically darker. Strength still controls the overall
+shadow intensity (0–100%). The effect is applied only to UV Y, not atlas index.
+After adjusting Strength, Boost, Distance or Samples, select the shaded faces
+in Edit Mode and click **Recalculate AO** to bake the updated result; controls
+are not live shaders. Turning on Scene Occlusion is required to consider
+separate objects. Increasing Samples reduces noise but does not itself make
+shadows darker.
+ Self occlusion includes the edited
 mesh, even unselected visible faces. Scene occlusion optionally includes
 other visible mesh objects, evaluated with modifiers outside Edit Mode.
 Smoothing follows selected face edges and avoids averaging dissimilar normals.
@@ -316,7 +330,7 @@ relative to the previous offset; reapply the material if you want to reset it.
 
 The older v0.1.0 companion demo .blend shows the original seven profiles,
 two independent floating-island gradients, and a floor/wall AO corner. That
-scene was **not rebuilt** with the new v0.4.0–v0.5.1 glossy/metallic profiles. The generated texture is packed.
+scene was **not rebuilt** with the new v0.4.0–v0.5.2 glossy/metallic profiles. The generated texture is packed.
 
 Previous v0.1.1 headless Blender 4.3.2 tests exercised registration, atlas generation/packing,
 PNG export/import, selected face isolation, all seven profiles, index, tone and contrast
@@ -351,7 +365,7 @@ Created by [Aisjam](https://aisjam.com.au/).
   mapped-curve evaluation and reapplication, but have **not yet** been run in
   Blender in this environment. N-panel curve editing requires GUI verification.
 
-### v0.5.1 verification
+### v0.5.2 verification
 
 - Python syntax checks pass for the add-on and Blender regression test file.
 - Portable tests pass for **all seven** square generator sizes, 4-band colours,
