@@ -10,6 +10,7 @@ assert s.projection == 'TOP_DOWN'
 assert s.x_scale == 'ZERO'
 assert s.uv_boundary == 'CLAMP'
 assert s.ao_enabled is False
+assert abs(s.ao_boost-12.0) < 1e-7
 assert s.resolution == '128'
 assert gm.parse_suffix("Chronolith_128x8.png")== (128,8)
 assert gm.parse_suffix("Chronolith_128x8.png.001")== (128,8)
@@ -163,8 +164,14 @@ uv=bm.loops.layers.uv.get(gm.UV_NAME)
 def floor_values(): return [l[uv].uv.y for f in bm.faces for l in f.loops]
 base=floor_values()
 s.ao_enabled=True; s.scene_ao=True; s.ao_distance=.5; s.ao_strength=.6
+s.ao_boost=1.0
+assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
+legacy_dark=floor_values()
+s.ao_boost=12.0
 assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
 dark=floor_values()
+assert all(new <= previous + 1e-6 for new,previous in zip(dark,legacy_dark)), (dark,legacy_dark)
+assert any(new < previous - .005 for new,previous in zip(dark,legacy_dark)), (dark,legacy_dark)
 assert max(dark)<min(base)-.05, (base,dark)
 assert bpy.ops.gm.recalculate_ao()=={'FINISHED'}
 assert close(floor_values(),dark)
