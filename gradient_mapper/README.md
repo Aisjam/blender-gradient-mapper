@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.3
+# Gradient Mapper — v0.5.4
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -225,28 +225,31 @@ min/max V to 0/1 unless already flat. Brightness is relative to the full texture
 height, not a percentage of the current V. Contrast scales deviations from
 the selected mean, preserving that mean unless values are clipped.
 
-## Scroll adjustment shortcuts (v0.5.3)
+## Scroll adjustment shortcuts (v0.5.4)
 
-Press **Ctrl+Alt+W** in the 3D Viewport while editing selected mesh faces, or
-click **Scroll Adjust (Ctrl+Alt+W)** in the N-panel. The temporary modal tool
-captures wheel events only while your mouse is over the visible Gradient Mapper tab of the N-panel in the
-originating 3D Viewport (the sidebar itself on Blender versions without tab detection), until you confirm or cancel:
+In Edit Mode, select gradient-mapped faces, then move your mouse over the
+**Gradient Mapper** N-panel tab. Hover Scroll is on by default. No shortcut
+or confirmation is required; each notch immediately adjusts the dedicated
+GradientUV layer. Move off the tab and the wheel returns to normal.
 
-| Input (while tool active) | Action |
+| Input while hovering | Action |
 |---|---|
 | Mouse wheel | Brightness ±10% per notch |
 | Shift + wheel | Brightness ±1% per notch |
 | Ctrl + wheel | Contrast ±10% per notch |
 | Ctrl + Shift + wheel | Contrast ±1% per notch |
-| Enter or left-click | Confirm |
-| Escape or right-click | Cancel and restore UV Y and AO bookkeeping |
+| Alt + wheel | Scroll the N-panel normally |
+| Ctrl + Z | Undo the previous adjustment |
 
 Scrolling up brightens/increases contrast; down darkens/decreases contrast.
-Move the pointer back over the viewport to zoom normally without ending the
-adjustment session. Move back over the N-panel to resume adjusting. You can also open or close the N-panel with N while adjusting. A closed
-N-panel or another sidebar tab does not capture wheel events when tab detection is supported. Outside this temporary mode, Blender's
-normal scrolling and zoom remain unchanged. The keyboard
-shortcut can be remapped in Blender's Keymap preferences (add-on keymap, Mesh).
+Turn off **Hover Scroll** to restore normal panel scrolling. Other tabs,
+Object Mode, a hidden sidebar, and selections without GradientUV retain
+normal wheel behaviour. Automatic hover requires Blender's active sidebar
+tab detection; on versions without it, use the manual shortcut.
+
+**Manual mode:** press Ctrl+Alt+W in the 3D Viewport, or click Manual Scroll
+in the panel, to adjust with the wheel in the viewport. Enter or left-click
+confirms and Esc or right-click cancels the manual session.
 
 ## UV Boundary mode (v0.3.0, relocated in v0.5.2)
 
