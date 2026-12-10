@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 3),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 4),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -319,6 +319,8 @@ class GM_Settings(bpy.types.PropertyGroup):
     falloff: BoolProperty(name="Distance falloff", default=True)
     assign_material: BoolProperty(name="Assign shared material", default=True)
     show_ao: BoolProperty(default=False, name="Ambient Occlusion")
+    hover_scroll: BoolProperty(name="Hover Scroll", default=True,
+        description="Adjust gradient UVs with the wheel while hovering this tab in Edit Mode; Alt+Wheel scrolls the panel normally")
     show_advanced: BoolProperty(default=False, name="Advanced Settings")
     show_colors: BoolProperty(default=False, name="Edit Gradient Colors")
     show_custom_curve: BoolProperty(default=False, name="Custom Response Curve")
@@ -941,11 +943,11 @@ def apply_profile(context, profile):
         obj.data.uv_layers.get(UV_NAME).active_render=True
     return count
 
-def adjust_uvs(context, action):
+def adjust_uvs(context, action, gradient_only=False):
     s=context.scene.gradient_mapper
     count=0
     for obj,bm,faces in targets(context):
-        uv=uv_layer(bm)
+        uv=bm.loops.layers.uv.get(UV_NAME) if gradient_only else uv_layer(bm)
         if uv is None:
             continue
         if action=='INDEX' and not s.image:
@@ -1256,17 +1258,81 @@ def mouse_over_sidebar(area, event):
     )
 
 
+def hover_scroll_context(context):
+    """Restrict the shared sidebar keymap to this tab, in mesh edit mode."""
+    area = context.area
+    region = context.region
+    settings = getattr(context.scene, 'gradient_mapper', None)
+    return bool(
+        context.mode == 'EDIT_MESH' and area and area.type == 'VIEW_3D'
+        and area.spaces.active.show_region_ui
+        and region and region.type == 'UI'
+        and getattr(region, 'active_panel_category', None) == 'Gradient Mapper'
+        and settings and settings.hover_scroll
+    )
+
+
+def wheel_action(increasing, shift=False, ctrl=False):
+    if ctrl:
+        return ('CONTRAST_UP1' if increasing else 'CONTRAST_DOWN1') if shift else ('CONTRAST_UP10' if increasing else 'CONTRAST_DOWN10')
+    return ('UP1' if increasing else 'DOWN1') if shift else ('UP10' if increasing else 'DOWN10')
+
+
+class GM_OT_HoverWheel(bpy.types.Operator):
+    """One undoable UV change per wheel notch, no modal session required."""
+    bl_idname = 'gm.hover_wheel'
+    bl_label = 'Gradient Mapper Hover Scroll'
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=[(key, name, name) for key, name in BRIGHTNESS_ACTIONS + CONTRAST_ACTIONS])
+
+    @classmethod
+    def poll(cls, context):
+        return hover_scroll_context(context)
+
+    def invoke(self, context, event):
+        if not mouse_over_sidebar(context.area, event):
+            return {'CANCELLED', 'PASS_THROUGH'}
+        return self.execute(context)
+
+    def execute(self, context):
+        # Only the dedicated GradientUV layer is safe for automatic editing.
+        if not adjust_uvs(context, self.action, gradient_only=True):
+            return {'CANCELLED', 'PASS_THROUGH'}
+        context.area.tag_redraw()
+        return {'FINISHED'}
+
+
+class GM_OT_HoverPanelScroll(bpy.types.Operator):
+    """Alt+Wheel is an escape hatch for navigating the long N-panel."""
+    bl_idname = 'gm.hover_panel_scroll'
+    bl_label = 'Scroll Gradient Mapper Panel'
+    bl_options = {'INTERNAL'}
+    up: BoolProperty(default=True)
+
+    @classmethod
+    def poll(cls, context):
+        return hover_scroll_context(context)
+
+    def invoke(self, context, event):
+        if not mouse_over_sidebar(context.area, event):
+            return {'CANCELLED', 'PASS_THROUGH'}
+        return self.execute(context)
+
+    def execute(self, context):
+        return (bpy.ops.view2d.scroll_up() if self.up else bpy.ops.view2d.scroll_down())
+
+
 class GM_OT_ScrollAdjust(EditOperator, bpy.types.Operator):
     """Temporarily capture mouse wheel for the selected faces' UV Y values.
 
     Only while active: Wheel=brightness 10%, Shift+Wheel=brightness 1%,
     Ctrl+Wheel=contrast 10%, Ctrl+Shift+Wheel=contrast 1%.
     Enter/LMB confirms; Esc/RMB restores initial UVs and AO bookkeeping.
-    Wheel events outside the visible N-panel pass through to Blender, even\n    while this tool is active.
+    Manual shortcut works in the originating 3D viewport.
     """
     bl_idname = 'gm.scroll_adjust'
     bl_label = 'Scroll Adjust Brightness / Contrast'
-    bl_description = 'Hover over the N-panel to adjust UVs with the wheel; Shift fine; Ctrl contrast; Enter confirm, Esc cancel'
+    bl_description = 'Manual wheel adjustments in the viewport; Shift fine; Ctrl contrast; Enter confirm, Esc cancel'
     bl_options = {'REGISTER','UNDO'}
 
     @classmethod
@@ -1291,7 +1357,7 @@ class GM_OT_ScrollAdjust(EditOperator, bpy.types.Operator):
             self.report({'WARNING'}, 'Select mapped mesh faces to adjust')
             return {'CANCELLED'}
         self._origin_area=context.area
-        self._origin_area.header_text_set('Gradient Mapper: Hover Gradient Mapper | Wheel: Brightness 10% | Shift: 1% | Ctrl: Contrast 10% | Ctrl+Shift: 1% | Enter/Click: Confirm | Esc/RMB: Cancel')
+        self._origin_area.header_text_set('Gradient Mapper: Manual Adjust | Wheel: Brightness 10% | Shift: 1% | Ctrl: Contrast 10% | Ctrl+Shift: 1% | Enter/Click: Confirm | Esc/RMB: Cancel')
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -1319,13 +1385,9 @@ class GM_OT_ScrollAdjust(EditOperator, bpy.types.Operator):
             # Let the user open/close the sidebar without ending adjustment.
             return {'RUNNING_MODAL', 'PASS_THROUGH'}
         if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
-            if not mouse_over_sidebar(self._origin_area, event):
+            if context.area != self._origin_area:
                 return {'RUNNING_MODAL', 'PASS_THROUGH'}
-            increasing = event.type == 'WHEELUPMOUSE'
-            if event.ctrl:
-                action = ('CONTRAST_UP1' if increasing else 'CONTRAST_DOWN1') if event.shift else ('CONTRAST_UP10' if increasing else 'CONTRAST_DOWN10')
-            else:
-                action = ('UP1' if increasing else 'DOWN1') if event.shift else ('UP10' if increasing else 'DOWN10')
+            action = wheel_action(event.type == 'WHEELUPMOUSE', event.shift, event.ctrl)
             adjust_uvs(context, action)
             if context.area is not None:
                 context.area.tag_redraw()
@@ -1431,8 +1493,10 @@ class GM_PT_Panel(bpy.types.Panel):
         for key,name in CONTRAST_ACTIONS:
             right.operator("gm.adjust_uv",text=name).action=key
         col.operator("gm.adjust_uv",text="Flip Y").action='FLIP'
-        col.operator('gm.scroll_adjust',text='Scroll Adjust  (Ctrl+Alt+W)',icon='EVENT_W')
-        col.label(text='Hover Gradient Mapper to adjust', icon='INFO')
+        col.operator('gm.scroll_adjust',text='Manual Scroll (Ctrl+Alt+W)',icon='EVENT_W')
+        box.prop(s, 'hover_scroll', text='Hover Scroll')
+        if s.hover_scroll:
+            box.label(text='Wheel: adjust  |  Alt+Wheel: scroll panel', icon='INFO')
         # AO and Advanced Settings are sibling sections, not nested.
         # The AO checkbox is simultaneously its enable and expand control.
         box=layout.box()
@@ -1458,7 +1522,7 @@ class GM_PT_Panel(bpy.types.Panel):
             box.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,
-         GM_OT_AssignMaterial, GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
+         GM_OT_AssignMaterial, GM_OT_Apply, GM_OT_ResetCustomCurve, GM_OT_Adjust, GM_OT_HoverWheel, GM_OT_HoverPanelScroll, GM_OT_ScrollAdjust, GM_OT_Recalculate, GM_PT_Panel)
 
 ADDON_KEYMAPS = []
 
@@ -1466,14 +1530,27 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.gradient_mapper=PointerProperty(type=GM_Settings)
-    # Only launch the wheel-capture tool on demand. The scroll wheel itself
-    # remains normal in the viewport, including while the tool is active.
+    # Native sidebar keymap: no background timer or persistent modal listener.
     wm = bpy.context.window_manager
     config = wm.keyconfigs.addon if wm else None
     if config:
         km = config.keymaps.new(name='Mesh', space_type='EMPTY')
         kmi = km.keymap_items.new('gm.scroll_adjust', 'W', 'PRESS', ctrl=True, alt=True)
         ADDON_KEYMAPS.append((km,kmi))
+        # ED_region_panels_init attaches this exact keymap to N-panel regions.
+        # The operator poll limits our entries to Gradient Mapper in Edit Mode.
+        km = config.keymaps.new(name='View2D Buttons List', space_type='EMPTY', region_type='WINDOW')
+        for event_type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE'):
+            increasing = event_type == 'WHEELUPMOUSE'
+            for shift, ctrl in ((False, False), (True, False), (False, True), (True, True)):
+                kmi = km.keymap_items.new('gm.hover_wheel', event_type, 'PRESS',
+                                          shift=shift, ctrl=ctrl, head=True)
+                kmi.properties.action = wheel_action(increasing, shift, ctrl)
+                ADDON_KEYMAPS.append((km, kmi))
+            kmi = km.keymap_items.new('gm.hover_panel_scroll', event_type, 'PRESS',
+                                      alt=True, head=True)
+            kmi.properties.up = increasing
+            ADDON_KEYMAPS.append((km, kmi))
 
 def unregister():
     for km,kmi in ADDON_KEYMAPS:
