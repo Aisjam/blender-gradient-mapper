@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 4),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 5),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -463,6 +463,38 @@ def update_uv_boundary(settings, context):
             if node and node.type == 'TEX_IMAGE' and node.image == image:
                 node.extension = extension
 
+def upgrade_legacy_material(mat, tex):
+    """Upgrade the original four-node emission material without clearing nodes."""
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    # Leave custom node graphs alone; only migrate the old generated chain.
+    if len(nodes) != 4 or len(links) != 3:
+        return
+    vector_links = tex.inputs["Vector"].links
+    color_links = tex.outputs["Color"].links
+    if len(vector_links) != 1 or len(color_links) != 1:
+        return
+    uv = vector_links[0].from_node
+    if uv.type != 'UVMAP' or uv.uv_map != UV_NAME:
+        return
+    emission = color_links[0].to_node
+    if emission.type != 'EMISSION' or color_links[0].to_socket != emission.inputs["Color"]:
+        return
+    surface_links = emission.outputs[0].links
+    if len(surface_links) != 1:
+        return
+    out = surface_links[0].to_node
+    if out.type != 'OUTPUT_MATERIAL' or surface_links[0].to_socket != out.inputs["Surface"]:
+        return
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = emission.location
+    if tuple(out.location) == (220.0, 0.0):
+        out.location.x = 330
+    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    nodes.remove(emission)
+
+
 def shared_material(image, boundary='CLAMP'):
     # Reuse only add-on-owned materials referencing this exact image.
     for mat in bpy.data.materials:
@@ -470,6 +502,7 @@ def shared_material(image, boundary='CLAMP'):
             tex = mat.node_tree.nodes.get("Gradient Map")
             if tex and tex.type == 'TEX_IMAGE' and tex.image == image:
                 tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
+                upgrade_legacy_material(mat, tex)
                 return mat
     mat = bpy.data.materials.new("GM | " + image.name)
     mat["gm_material"] = True
@@ -485,13 +518,13 @@ def shared_material(image, boundary='CLAMP'):
     tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
     tex.interpolation = 'Linear'
     tex.location = (-300,0)
-    emission = nodes.new("ShaderNodeEmission")
-    emission.location = (0,0)
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (0,0)
     out = nodes.new("ShaderNodeOutputMaterial")
-    out.location = (220,0)
+    out.location = (330,0)
     links.new(uv.outputs["UV"], tex.inputs["Vector"])
-    links.new(tex.outputs["Color"], emission.inputs["Color"])
-    links.new(emission.outputs[0], out.inputs["Surface"])
+    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
 
 def targets(context):

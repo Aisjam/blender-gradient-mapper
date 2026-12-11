@@ -1,10 +1,10 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.4
+# Gradient Mapper — v0.5.5
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
-projection and precision UV tools. Material profiles share one image and one unlit material per atlas.
+projection and precision UV tools. Material profiles share one image and one Principled BSDF material per atlas.
 No external packages or runtime shader are required in your game.
 
 ## Install
@@ -55,12 +55,15 @@ verified.
 - Save Map PNG exports an image for your game engine. Keep the suffix for
   automatic layout detection. Pack loaded external images manually if moving
   the .blend to another computer.
-- The shared material is unlit (emission), with linear filtering and extend
-  addressing. One material is created per image, not per band/profile. Applying
-  a profile assigns it only to selected faces; other materials are retained
-  and their face assignments are remapped when slot order changes.
-  Set your game material to unlit if you want the baked appearance without
-  additional lighting.
+- The shared material uses Principled BSDF, with the gradient atlas connected
+  to Base Color, linear filtering and extend addressing. It responds to scene
+  lighting and can be adjusted using the usual Principled BSDF controls.
+  One material is created per image, not per band/profile. Applying a profile
+  assigns it only to selected faces; other materials are retained and their
+  face assignments are remapped when slot order changes. Reapplying an
+  unchanged legacy emission material upgrades it in place; customized node
+  graphs are left intact. Set your game material to unlit if you want the
+  baked appearance without additional lighting.
 
 
 ## Assign Material to Selected (v0.5.2)
