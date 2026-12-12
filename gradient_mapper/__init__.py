@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 5),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 6),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -463,36 +463,73 @@ def update_uv_boundary(settings, context):
             if node and node.type == 'TEX_IMAGE' and node.image == image:
                 node.extension = extension
 
-def upgrade_legacy_material(mat, tex):
-    """Upgrade the original four-node emission material without clearing nodes."""
-    nodes, links = mat.node_tree.nodes, mat.node_tree.links
-    # Leave custom node graphs alone; only migrate the old generated chain.
-    if len(nodes) != 4 or len(links) != 3:
+def connect_material_input(links, source, target):
+    """Keep an existing correct link, otherwise enforce the requested link."""
+    if len(target.links) == 1 and target.links[0].from_socket == source:
         return
-    vector_links = tex.inputs["Vector"].links
-    color_links = tex.outputs["Color"].links
-    if len(vector_links) != 1 or len(color_links) != 1:
-        return
-    uv = vector_links[0].from_node
-    if uv.type != 'UVMAP' or uv.uv_map != UV_NAME:
-        return
-    emission = color_links[0].to_node
-    if emission.type != 'EMISSION' or color_links[0].to_socket != emission.inputs["Color"]:
-        return
-    surface_links = emission.outputs[0].links
-    if len(surface_links) != 1:
-        return
-    out = surface_links[0].to_node
-    if out.type != 'OUTPUT_MATERIAL' or surface_links[0].to_socket != out.inputs["Surface"]:
-        return
+    for link in list(target.links):
+        links.remove(link)
+    links.new(source, target)
 
-    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = emission.location
-    if tuple(out.location) == (220.0, 0.0):
-        out.location.x = 330
-    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-    nodes.remove(emission)
+
+def ensure_principled_material(mat, tex, boundary):
+    """Always apply a non-emissive Principled BSDF surface to the atlas."""
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+
+    # Reuse a correctly mapped UV node, or restore the generated atlas mapping.
+    uv = next((link.from_node for link in tex.inputs["Vector"].links
+               if link.from_node.type == 'UVMAP' and link.from_node.uv_map == UV_NAME), None)
+    if uv is None:
+        uv = next((node for node in nodes
+                   if node.type == 'UVMAP' and node.uv_map == UV_NAME), None)
+    if uv is None:
+        uv = nodes.new("ShaderNodeUVMap")
+        uv.uv_map = UV_NAME
+        uv.location = (-540, 0)
+    tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
+    tex.mute = False
+    connect_material_input(links, uv.outputs["UV"], tex.inputs["Vector"])
+
+    outputs = [node for node in nodes if node.type == 'OUTPUT_MATERIAL']
+    if not outputs:
+        out = nodes.new("ShaderNodeOutputMaterial")
+        out.location = (330, 0)
+        outputs.append(out)
+
+    # Prefer the Principled node already connected to the active output so its
+    # roughness, metallic and other PBR settings survive repeated application.
+    active = next((node for node in outputs if node.is_active_output), outputs[0])
+    bsdf = next((link.from_node for link in active.inputs["Surface"].links
+                 if link.from_node.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:
+        bsdf = next((node for node in nodes if node.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (0, 0)
+
+    # Do not return a legacy emission/mixed/custom shader simply because it
+    # references the same atlas. Remove all competing shader-producing nodes,
+    # including shader groups, while retaining non-shader PBR helper nodes.
+    for node in list(nodes):
+        if node != bsdf and any(socket.type == 'SHADER' for socket in node.outputs):
+            nodes.remove(node)
+
+    bsdf.mute = False
+    connect_material_input(links, tex.outputs["Color"], bsdf.inputs["Base Color"])
+    # Even Principled itself must not contribute emission.
+    for name, value in (("Emission Strength", 0.0), ("Emission Color", (0.0, 0.0, 0.0, 1.0))):
+        socket = bsdf.inputs[name]
+        for link in list(socket.links):
+            links.remove(link)
+        socket.default_value = value
+
+    # Cover all render-engine output nodes, not only the currently active one.
+    for out in outputs:
+        connect_material_input(links, bsdf.outputs["BSDF"], out.inputs["Surface"])
+        for link in list(out.inputs["Volume"].links):
+            links.remove(link)
+        if tuple(out.location) == (220.0, 0.0):
+            out.location.x = 330
 
 
 def shared_material(image, boundary='CLAMP'):
@@ -501,30 +538,19 @@ def shared_material(image, boundary='CLAMP'):
         if mat.get("gm_material") and mat.use_nodes:
             tex = mat.node_tree.nodes.get("Gradient Map")
             if tex and tex.type == 'TEX_IMAGE' and tex.image == image:
-                tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
-                upgrade_legacy_material(mat, tex)
+                ensure_principled_material(mat, tex, boundary)
                 return mat
     mat = bpy.data.materials.new("GM | " + image.name)
     mat["gm_material"] = True
     mat.use_nodes = True
-    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    nodes = mat.node_tree.nodes
     nodes.clear()
-    uv = nodes.new("ShaderNodeUVMap")
-    uv.uv_map = UV_NAME
-    uv.location = (-540,0)
     tex = nodes.new("ShaderNodeTexImage")
     tex.name = "Gradient Map"
     tex.image = image
-    tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
     tex.interpolation = 'Linear'
-    tex.location = (-300,0)
-    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = (0,0)
-    out = nodes.new("ShaderNodeOutputMaterial")
-    out.location = (330,0)
-    links.new(uv.outputs["UV"], tex.inputs["Vector"])
-    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    tex.location = (-300, 0)
+    ensure_principled_material(mat, tex, boundary)
     return mat
 
 def targets(context):

@@ -42,10 +42,16 @@ assert tex.inputs['Vector'].links[0].from_node.uv_map == gm.UV_NAME
 
 def check_principled():
     bsdf = next(node for node in nodes if node.type == 'BSDF_PRINCIPLED')
-    assert not any(node.type == 'EMISSION' for node in nodes)
+    shader_nodes = [node for node in nodes if any(socket.type == 'SHADER' for socket in node.outputs)]
+    assert shader_nodes == [bsdf]
     assert bsdf.inputs['Base Color'].links[0].from_socket == tex.outputs['Color']
-    assert out.inputs['Surface'].links[0].from_socket == bsdf.outputs['BSDF']
+    for output in (node for node in nodes if node.type == 'OUTPUT_MATERIAL'):
+        assert output.inputs['Surface'].links[0].from_socket == bsdf.outputs['BSDF']
+        assert not output.inputs['Volume'].is_linked
+    assert not bsdf.inputs['Emission Strength'].is_linked
+    assert not bsdf.inputs['Emission Color'].is_linked
     assert bsdf.inputs['Emission Strength'].default_value == 0.0
+    assert tuple(bsdf.inputs['Emission Color'].default_value) == (0.0, 0.0, 0.0, 1.0)
     return bsdf
 
 
@@ -53,25 +59,42 @@ def check_principled():
 bsdf = check_principled()
 assert len(nodes) == 4 and len(links) == 3
 
-# Recreate the original generated graph and confirm custom graphs are untouched.
+# Recreate a legacy emission graph with extra nodes, a mix and an alternate
+# renderer output. The old migration guard skipped such graphs.
 nodes.remove(bsdf)
 legacy = nodes.new('ShaderNodeEmission')
 legacy.location = (0, 0)
 out.location = (220, 0)
 links.new(tex.outputs['Color'], legacy.inputs['Color'])
-links.new(legacy.outputs[0], out.inputs['Surface'])
 custom = nodes.new('ShaderNodeValue')
-assert gm.shared_material(image) == mat
-assert out.inputs['Surface'].links[0].from_node == legacy
-nodes.remove(custom)
+links.new(custom.outputs[0], legacy.inputs['Strength'])
+diffuse = nodes.new('ShaderNodeBsdfDiffuse')
+mix = nodes.new('ShaderNodeMixShader')
+links.new(legacy.outputs[0], mix.inputs[1])
+links.new(diffuse.outputs[0], mix.inputs[2])
+links.new(mix.outputs[0], out.inputs['Surface'])
+secondary = nodes.new('ShaderNodeOutputMaterial')
+secondary.target = 'CYCLES'
+links.new(legacy.outputs[0], secondary.inputs['Surface'])
 
-# Reapplying upgrades the original material in-place without changing UVs.
+# Reapplying upgrades even a customized legacy graph in-place.
 assert bpy.ops.gm.assign_material_selected() == {'FINISHED'}
 assert obj.data.materials[0] == mat
 assert [tuple(loop[uv].uv) for loop in face.loops] == original_uvs
 bsdf = check_principled()
-assert len(nodes) == 4 and len(links) == 3
+assert custom in list(nodes)
 assert out.location.x == 330
+
+# A Principled material with its emission inputs enabled is also repaired by
+# normal profile application, not just the direct Assign Material operator.
+bsdf.inputs['Roughness'].default_value = .73
+bsdf.inputs['Emission Strength'].default_value = 2.0
+links.new(tex.outputs['Color'], bsdf.inputs['Emission Color'])
+links.new(custom.outputs[0], bsdf.inputs['Emission Strength'])
+assert bpy.ops.gm.apply_material(profile='Diffuse') == {'FINISHED'}
+assert obj.data.materials[0] == mat
+assert check_principled() == bsdf
+assert abs(bsdf.inputs['Roughness'].default_value - .73) < 1e-6
 
 # Reused Principled materials retain user edits and the existing wrap behavior.
 bsdf.inputs['Roughness'].default_value = .73
@@ -84,6 +107,14 @@ assert [tuple(loop[uv].uv) for loop in face.loops] == original_uvs
 assert len([m for m in bpy.data.materials if m.get('gm_material')]) == 1
 assert face.material_index == 0
 assert obj.data.materials[other.material_index] is None
+
+# The enforcement never modifies unrelated materials.
+unrelated = bpy.data.materials.new('Unrelated emission')
+unrelated.use_nodes = True
+unrelated.node_tree.nodes.clear()
+unrelated.node_tree.nodes.new('ShaderNodeEmission')
+assert gm.shared_material(image) == mat
+assert any(node.type == 'EMISSION' for node in unrelated.node_tree.nodes)
 
 bpy.ops.object.mode_set(mode='OBJECT')
 gm.unregister()
