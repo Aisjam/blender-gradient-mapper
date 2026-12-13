@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 7),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 8),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -451,6 +451,39 @@ def generate_basic_preset(s):
         colour.shadow, colour.mid, colour.highlight = defaults
     return generate_map(s)
 
+def is_gradient_material(mat):
+    """Recognize original GM materials even when a copy lost its custom tag."""
+    return mat is not None and (mat.get("gm_material") or mat.name.startswith("GM | "))
+
+
+def material_atlas_node(mat, image=None):
+    """Find the atlas by name, the surface color link, or a sole image node."""
+    if not mat.use_nodes or mat.node_tree is None:
+        return None
+    nodes = mat.node_tree.nodes
+    candidates = [node for node in nodes if node.type == 'TEX_IMAGE'
+                  and node.image is not None and (image is None or node.image == image)]
+    named = nodes.get("Gradient Map")
+    if named in candidates:
+        return named
+    for output in (node for node in nodes if node.type == 'OUTPUT_MATERIAL'):
+        for surface in output.inputs["Surface"].links:
+            socket_name = {'EMISSION': 'Color', 'BSDF_PRINCIPLED': 'Base Color'}.get(surface.from_node.type)
+            if socket_name:
+                for color in surface.from_node.inputs[socket_name].links:
+                    if color.from_node in candidates:
+                        return color.from_node
+    # Duplicated Blender materials get a .001 suffix even when their image
+    # node was renamed. Prefer a unique image matching the old GM name.
+    if mat.name.startswith("GM | "):
+        atlas_name = mat.name[len("GM | "):]
+        for name in (atlas_name, re.sub(r'\.\d{3,}$', '', atlas_name)):
+            matches = [node for node in candidates if node.image.name == name]
+            if len(matches) == 1:
+                return matches[0]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def update_uv_boundary(settings, context):
     """Synchronise add-on materials to the atlas wrap mode, on settings change."""
     image = settings.image
@@ -458,9 +491,9 @@ def update_uv_boundary(settings, context):
         return
     extension = 'EXTEND' if settings.uv_boundary == 'CLAMP' else settings.uv_boundary
     for mat in bpy.data.materials:
-        if mat.get('gm_material') and mat.use_nodes:
-            node = mat.node_tree.nodes.get('Gradient Map')
-            if node and node.type == 'TEX_IMAGE' and node.image == image:
+        if is_gradient_material(mat) and mat.library is None:
+            node = material_atlas_node(mat, image)
+            if node is not None:
                 node.extension = extension
 
 def connect_material_input(links, source, target):
@@ -476,22 +509,23 @@ def ensure_principled_material(mat, tex, boundary):
     """Always apply a non-emissive Principled BSDF surface to the atlas."""
     nodes, links = mat.node_tree.nodes, mat.node_tree.links
 
-    # Reuse a correctly mapped UV node, or restore the generated atlas mapping.
-    uv = next((link.from_node for link in tex.inputs["Vector"].links
-               if link.from_node.type == 'UVMAP'), None)
-    if uv is None:
-        uv = next((node for node in nodes
-                   if node.type == 'UVMAP' and node.uv_map == UV_NAME), None)
-    if uv is None:
-        uv = nodes.new("ShaderNodeUVMap")
-        uv.location = (-540, 0)
-    # Retarget older GradientUV nodes rather than adding a second UV node.
-    for uv_node in nodes:
-        if uv_node.type == 'UVMAP':
-            uv_node.uv_map = UV_NAME
-    tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
-    tex.mute = False
-    connect_material_input(links, uv.outputs["UV"], tex.inputs["Vector"])
+    if tex is not None:
+        # Reuse a correctly mapped UV node, or restore the generated atlas mapping.
+        uv = next((link.from_node for link in tex.inputs["Vector"].links
+                   if link.from_node.type == 'UVMAP'), None)
+        if uv is None:
+            uv = next((node for node in nodes
+                       if node.type == 'UVMAP' and node.uv_map == UV_NAME), None)
+        if uv is None:
+            uv = nodes.new("ShaderNodeUVMap")
+            uv.location = (-540, 0)
+        # Retarget older GradientUV nodes rather than adding a second UV node.
+        for uv_node in nodes:
+            if uv_node.type == 'UVMAP':
+                uv_node.uv_map = UV_NAME
+        tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
+        tex.mute = False
+        connect_material_input(links, uv.outputs["UV"], tex.inputs["Vector"])
 
     outputs = [node for node in nodes if node.type == 'OUTPUT_MATERIAL']
     if not outputs:
@@ -518,7 +552,8 @@ def ensure_principled_material(mat, tex, boundary):
             nodes.remove(node)
 
     bsdf.mute = False
-    connect_material_input(links, tex.outputs["Color"], bsdf.inputs["Base Color"])
+    if tex is not None:
+        connect_material_input(links, tex.outputs["Color"], bsdf.inputs["Base Color"])
     # Even Principled itself must not contribute emission.
     for name, value in (("Emission Strength", 0.0), ("Emission Color", (0.0, 0.0, 0.0, 1.0))):
         socket = bsdf.inputs[name]
@@ -536,11 +571,14 @@ def ensure_principled_material(mat, tex, boundary):
 
 
 def shared_material(image, boundary='CLAMP'):
-    # Reuse only add-on-owned materials referencing this exact image.
+    # Reuse add-on-owned materials referencing this exact image, including
+    # copied or older materials whose image node or custom tag was renamed.
     for mat in bpy.data.materials:
-        if mat.get("gm_material") and mat.use_nodes:
-            tex = mat.node_tree.nodes.get("Gradient Map")
-            if tex and tex.type == 'TEX_IMAGE' and tex.image == image:
+        if is_gradient_material(mat) and mat.library is None:
+            tex = material_atlas_node(mat, image)
+            if tex is not None:
+                mat["gm_material"] = True
+                tex.name = "Gradient Map"
                 ensure_principled_material(mat, tex, boundary)
                 return mat
     mat = bpy.data.materials.new("GM | " + image.name)
@@ -792,6 +830,77 @@ def uv_layer(bm, create=False, obj=None):
         layers.remove(legacy)
         layer = layers.get(UV_NAME)
     return layer
+
+def repair_mesh_uvmap(obj):
+    """Migrate the old GM UV map in either Object or Edit Mode."""
+    mesh = obj.data
+    if mesh.library is not None:
+        return
+    if mesh.is_editmode:
+        bm = bmesh.from_edit_mesh(mesh)
+        uv_layer(bm, True, obj)
+        bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+    else:
+        layers = mesh.uv_layers
+        uv = layers.get(UV_NAME)
+        legacy = layers.get(LEGACY_UV_NAME)
+        imported = legacy is not None and mesh.attributes.get(MODE) is None
+        if uv is None:
+            source = legacy or layers.active
+            if source is not None:
+                source.name = UV_NAME
+            else:
+                layers.new(name=UV_NAME, do_init=False)
+        elif legacy is not None:
+            mode = mesh.attributes.get(MODE)
+            for i in range(len(mesh.loops)):
+                if mode is None or mode.data[i].value:
+                    uv.data[i].uv = legacy.data[i].uv
+            layers.remove(legacy)
+        if imported:
+            mode = mesh.attributes.new(name=MODE, type='INT', domain='CORNER')
+            mode.data.foreach_set('value', [2] * len(mesh.loops))
+    uv = mesh.uv_layers.get(UV_NAME)
+    if uv is not None:
+        mesh.uv_layers.active = uv
+        uv.active_render = True
+
+
+def repair_existing_gradient_materials():
+    """Upgrade every local GM material, even before the user reapplies it."""
+    repaired = set()
+    for mat in bpy.data.materials:
+        if not is_gradient_material(mat) or mat.library is not None:
+            continue
+        # Do not rely on the active image, current object or exact node name.
+        mat.use_nodes = True
+        tex = material_atlas_node(mat)
+        if tex is not None:
+            tex.name = "Gradient Map"
+        boundary = tex.extension if tex is not None else 'CLAMP'
+        ensure_principled_material(mat, tex, boundary)
+        mat["gm_material"] = True
+        repaired.add(mat)
+    # Only migrate UVs on meshes actually using a repaired GM material.
+    # Do not remove other material slots until explicit material application.
+    seen = set()
+    for obj in bpy.data.objects:
+        if obj.type != 'MESH' or obj.data in seen:
+            continue
+        if any(slot.material in repaired for slot in obj.material_slots):
+            repair_mesh_uvmap(obj)
+            seen.add(obj.data)
+
+
+@bpy.app.handlers.persistent
+def repair_gradient_materials_on_load(_):
+    repair_existing_gradient_materials()
+
+
+def repair_gradient_materials_on_enable():
+    repair_existing_gradient_materials()
+    return None
+
 
 def x_layers(bm):
     """Per-corner local U and mapping type, retained for band reassignment."""
@@ -1602,7 +1711,16 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.gradient_mapper=PointerProperty(type=GM_Settings)
-    # Native sidebar keymap: no background timer or persistent modal listener.
+    # Repair saved .blend materials on enable and every file load. Blender
+    # restricts bpy.data during preferences-driven add-on registration, so a
+    # single deferred callback handles that case after registration completes.
+    if repair_gradient_materials_on_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(repair_gradient_materials_on_load)
+    if hasattr(bpy.data, "materials"):
+        repair_existing_gradient_materials()
+    elif not bpy.app.timers.is_registered(repair_gradient_materials_on_enable):
+        bpy.app.timers.register(repair_gradient_materials_on_enable, first_interval=0.0)
+    # Native sidebar keymap: no continuous background timer or modal listener.
     wm = bpy.context.window_manager
     config = wm.keyconfigs.addon if wm else None
     if config:
@@ -1625,6 +1743,10 @@ def register():
             ADDON_KEYMAPS.append((km, kmi))
 
 def unregister():
+    if repair_gradient_materials_on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(repair_gradient_materials_on_load)
+    if bpy.app.timers.is_registered(repair_gradient_materials_on_enable):
+        bpy.app.timers.unregister(repair_gradient_materials_on_enable)
     for km,kmi in ADDON_KEYMAPS:
         km.keymap_items.remove(kmi)
     ADDON_KEYMAPS.clear()

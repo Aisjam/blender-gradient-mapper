@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.7
+# Gradient Mapper — v0.5.8
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -8,6 +8,10 @@ projection and precision UV tools. Material profiles share one image and one Pri
 No external packages or runtime shader are required in your game.
 
 ## Install
+
+**[Download the v0.5.8 Blender installer (ZIP)](https://github.com/Aisjam/blender-gradient-mapper/raw/main/dist/Gradient_Mapper_0.5.8.zip)**
+
+Use this versioned installable archive, not GitHub's outer **Code → Download ZIP** source archive. Remove or disable older Gradient Mapper add-on copies before reinstalling; confirm version 0.5.8 in Blender's Add-ons preferences.
 
 1. Blender 4.2+: **Edit > Preferences > Add-ons > Install from Disk** (use the
    dropdown in the top-right, if required). Select the ZIP; do not extract it.
@@ -64,8 +68,14 @@ verified.
   rebaked. Every application enforces a non-emissive Principled BSDF surface,
   including legacy mixed-shader Gradient Mapper materials. Competing shaders
   are removed; compatible Principled settings and non-shader helpers remain.
+  On enabling the add-on and opening a .blend, all local Gradient Mapper
+  materials (including older `GM | ...` copies) are repaired automatically,
+  even if the material is not currently selected or the atlas node was
+  renamed. Associated legacy GradientUV layers are migrated to UVMap.
+  This repair does not change other material slots until the user applies
+  the material explicitly.
 
-## Assign Material to Selected (v0.5.7)
+## Assign Material to Selected (v0.5.8)
 
 In Edit Mode, select mesh faces, then click **Apply Material → Assign Material to Selected**.
 This replaces the affected mesh's material slots with the single atlas material
