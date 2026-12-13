@@ -71,8 +71,8 @@ for k in [i for i in ours if i.idname=='gm.hover_panel_scroll']:
     assert k.alt and k.properties.up==(k.type=='WHEELUPMOUSE')
 assert 'UNDO' in gm.GM_OT_HoverWheel.bl_options
 
-# Real mesh UV changes, no modifier or shortcut needed. The generic active
-# UVMap is never adjusted by auto hover; only the dedicated layer is.
+# Real mesh UV changes, no modifier or shortcut needed. Ordinary unmapped
+# UVMap corners are never adjusted by auto hover.
 obj=bpy.context.object
 bpy.ops.object.mode_set(mode='EDIT')
 bpy.ops.mesh.select_all(action='SELECT')
@@ -86,11 +86,13 @@ op=NS(action='UP10')
 op.execute=lambda c: gm.GM_OT_HoverWheel.execute(op,c)
 assert gm.GM_OT_HoverWheel.invoke(op,ctx,wheel(800,300))=={'CANCELLED','PASS_THROUGH'}
 assert old_uv==[tuple(l[normal].uv) for f in bm.faces for l in f.loops]
-uv=bm.loops.layers.uv.new(gm.UV_NAME)
+uv=normal
+mode=bm.loops.layers.int.new(gm.MODE)
 for f in bm.faces:
     for n,l in enumerate(f.loops):
         l[uv].uv=(.25,.2+.15*n)
-        l[normal].uv=(.75,.7)
+        l[mode]=1
+assert len(bm.loops.layers.uv)==1
 bmesh.update_edit_mesh(obj.data)
 def ys():
     return [l[uv].uv.y for f in bm.faces for l in f.loops]
@@ -107,8 +109,8 @@ op.action='CONTRAST_UP10'
 before=ys()
 assert gm.GM_OT_HoverWheel.invoke(op,ctx,wheel(800,300,ctrl=True))=={'FINISHED'}
 assert max(ys())-min(ys())>max(before)-min(before)
-assert all(abs(l[uv].uv.x-.25)<1e-6 and abs(l[normal].uv.y-.7)<1e-6
-           for f in bm.faces for l in f.loops)
+assert all(abs(l[uv].uv.x-.25)<1e-6 for f in bm.faces for l in f.loops)
+assert len(bm.loops.layers.uv)==1
 bpy.ops.mesh.select_all(action='DESELECT')
 assert gm.GM_OT_HoverWheel.invoke(op,ctx,wheel(800,300))=={'CANCELLED','PASS_THROUGH'}
 

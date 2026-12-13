@@ -1,6 +1,6 @@
 """Selection-driven gradient atlas UV texturing."""
 bl_info = {
-    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 6),
+    "name": "Gradient Mapper", "author": "Aisjam", "version": (0, 5, 7),
     "blender": (4, 2, 0), "location": "View3D > Sidebar > Gradient Mapper",
     "description": "One texture, one material, selection-driven gradient UV shading",
     "category": "UV",
@@ -21,7 +21,8 @@ from bpy_extras.io_utils import ImportHelper, ExportHelper
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-UV_NAME = "GradientUV"
+UV_NAME = "UVMap"
+LEGACY_UV_NAME = "GradientUV"
 DELTA = "_gm_ao_delta"
 MODE = "_gm_mode"
 U_LOCAL = "_gm_u_local"
@@ -317,7 +318,6 @@ class GM_Settings(bpy.types.PropertyGroup):
     scene_ao: BoolProperty(name="Scene occlusion", default=False)
     smoothing: IntProperty(name="AO smoothing", default=2,min=0,max=10)
     falloff: BoolProperty(name="Distance falloff", default=True)
-    assign_material: BoolProperty(name="Assign shared material", default=True)
     show_ao: BoolProperty(default=False, name="Ambient Occlusion")
     hover_scroll: BoolProperty(name="Hover Scroll", default=True,
         description="Adjust gradient UVs with the wheel while hovering this tab in Edit Mode; Alt+Wheel scrolls the panel normally")
@@ -478,14 +478,17 @@ def ensure_principled_material(mat, tex, boundary):
 
     # Reuse a correctly mapped UV node, or restore the generated atlas mapping.
     uv = next((link.from_node for link in tex.inputs["Vector"].links
-               if link.from_node.type == 'UVMAP' and link.from_node.uv_map == UV_NAME), None)
+               if link.from_node.type == 'UVMAP'), None)
     if uv is None:
         uv = next((node for node in nodes
                    if node.type == 'UVMAP' and node.uv_map == UV_NAME), None)
     if uv is None:
         uv = nodes.new("ShaderNodeUVMap")
-        uv.uv_map = UV_NAME
         uv.location = (-540, 0)
+    # Retarget older GradientUV nodes rather than adding a second UV node.
+    for uv_node in nodes:
+        if uv_node.type == 'UVMAP':
+            uv_node.uv_map = UV_NAME
     tex.extension = 'EXTEND' if boundary == 'CLAMP' else boundary
     tex.mute = False
     connect_material_input(links, uv.outputs["UV"], tex.inputs["Vector"])
@@ -752,16 +755,43 @@ def ambient_occlusion(point, normal, trees, s):
             total += clamp(1-closest/s.ao_distance) if s.falloff else 1.
     return total/s.rays
 
-def uv_layer(bm, create=False):
-    layer=bm.loops.layers.uv.get(UV_NAME)
-    if layer is None and create:
-        old=bm.loops.layers.uv.active
-        layer=bm.loops.layers.uv.new(UV_NAME)
-        if old:
-            for f in bm.faces:
-                for l in f.loops:
-                    l[layer].uv=l[old].uv
-    return layer or (bm.loops.layers.uv.active if not create else None)
+def uv_layer(bm, create=False, obj=None):
+    """Use UVMap in place; never create a second UV layer for gradient data."""
+    layers = bm.loops.layers.uv
+    layer = layers.get(UV_NAME)
+    if not create:
+        return layer
+
+    legacy = layers.get(LEGACY_UV_NAME)
+    if layer is None:
+        # Rename the existing gradient/active UV map, or create UVMap only on
+        # a mesh with no UV maps. The Blender mesh RNA rename also updates BMesh.
+        source = legacy or layers.active
+        if source is None:
+            return layers.new(UV_NAME)
+        obj.data.uv_layers[source.name].name = UV_NAME
+        layer = layers.get(UV_NAME)
+        if legacy is not None and bm.loops.layers.int.get(MODE) is None:
+            mode = bm.loops.layers.int.new(MODE)
+            for face in bm.faces:
+                for loop in face.loops:
+                    loop[mode] = 2
+    elif legacy is not None:
+        # Consolidate the old add-on layer into UVMap without overwriting the
+        # original UVs of unmapped corners. Preserve other user-created maps.
+        mode = bm.loops.layers.int.get(MODE)
+        imported = mode is None
+        if imported:
+            mode = bm.loops.layers.int.new(MODE)
+        for face in bm.faces:
+            for loop in face.loops:
+                if imported or loop[mode]:
+                    loop[layer].uv = loop[legacy].uv
+                    if imported:
+                        loop[mode] = 2
+        layers.remove(legacy)
+        layer = layers.get(UV_NAME)
+    return layer
 
 def x_layers(bm):
     """Per-corner local U and mapping type, retained for band reassignment."""
@@ -789,45 +819,22 @@ def ao_layers(bm):
     ints, floats=bm.loops.layers.int,bm.loops.layers.float
     return ints.get(MODE) or ints.new(MODE), floats.get(DELTA) or floats.new(DELTA)
 
-def material_slot(obj, mat, bm, selected_faces):
-    """Put the gradient material in Blender's *first* slot (index 0).
-
-    Remap existing faces when swapping slots so that unselected faces keep
-    their previous materials. Meshes with no slots need a blank fallback slot
-    for unselected faces: otherwise inserting a material into slot 0 would
-    inadvertently colour every face on the object.
-    """
+def material_slot(obj, mat, bm):
+    """Enforce one data-linked material slot and index zero on every face."""
     slots = obj.data.materials
-    if not slots:
+    if len(slots) != 1 or slots[0] != mat:
+        slots.clear()
         slots.append(mat)
-        if len(selected_faces) < len(bm.faces):
-            slots.append(None)
-            for face in bm.faces:
-                face.material_index = 1
-        return 0
-    if slots[0] == mat:
-        return 0
-
-    # If a previous version appended the gradient to slot 1 (or later), move
-    # that existing slot to the front instead of creating another material.
-    existing = next((i for i, material in enumerate(slots)
-                     if i > 0 and material == mat), None)
-    if existing is None:
-        slots.append(mat)
-        existing = len(slots) - 1
-    first = slots[0]
-    slots[0] = mat
-    slots[existing] = first
+    # Object-linked overrides can otherwise hide the actual shared BSDF.
+    obj.material_slots[0].link = 'DATA'
+    obj.active_material_index = 0
     for face in bm.faces:
-        if face.material_index == 0:
-            face.material_index = existing
-        elif face.material_index == existing:
-            face.material_index = 0
+        face.material_index = 0
     return 0
 
 
 def assign_material_to_selection(context):
-    """Bind the atlas material to selected faces without rebaking mapped UVs."""
+    """Assign one atlas material to the mesh without rebaking selected mapped UVs."""
     s = context.scene.gradient_mapper
     if s.image is None:
         raise ValueError("Generate or load a gradient map first.")
@@ -839,10 +846,10 @@ def assign_material_to_selection(context):
     mat = shared_material(s.image, s.uv_boundary)
     count = 0
     for obj, bm, faces in selected:
-        uv = uv_layer(bm, True)
+        uv = uv_layer(bm, True, obj)
         modes, deltas = ao_layers(bm)
         u_local, u_mode = x_layers(bm)
-        slot = material_slot(obj, mat, bm, faces)
+        slot = material_slot(obj, mat, bm)
         for face in faces:
             face.material_index = slot
             # Fresh faces start with the chosen band's midtone; existing
@@ -901,7 +908,7 @@ def apply_profile(context, profile):
     if s.bands > s.image.size[0]:
         raise ValueError("Band count exceeds image width.")
     s.index=min(s.index,s.bands-1)
-    mat=shared_material(s.image, s.uv_boundary) if s.assign_material else None
+    mat=shared_material(s.image, s.uv_boundary)
     custom_mapping = None
     if profile == "Custom":
         node = custom_curve_node(s, create=True)
@@ -912,10 +919,10 @@ def apply_profile(context, profile):
     view = viewport_projection(context) if s.projection == 'SCREEN' else None
     front = (view.view_rotation @ Vector((0,0,1))).normalized() if view else None
     for obj,bm,faces in selected:
-        uv=uv_layer(bm,True)
+        uv=uv_layer(bm,True,obj)
         modes,deltas=ao_layers(bm)
         u_local_layer,u_mode_layer=x_layers(bm)
-        slot=material_slot(obj,mat,bm,faces) if mat else None
+        slot=material_slot(obj,mat,bm)
         normal_matrix=obj.matrix_world.to_3x3().inverted_safe().transposed()
         solid=profile=="Solid Shaded"
         trees=occluders(context,obj,s,cache) if s.ao_enabled and not solid else []
@@ -963,8 +970,7 @@ def apply_profile(context, profile):
             else:
                 light_axis = Vector((0,0,1))
             for f in region:
-                if slot is not None:
-                    f.material_index=slot
+                f.material_index=slot
                 count+=1
                 for l in f.loops:
                     n=world_normal(obj,l,normal_matrix)
@@ -997,7 +1003,7 @@ def apply_profile(context, profile):
                     l[modes]=2 if solid else 1
                     l[deltas]=base-v
         update_mesh(obj)
-        # Make the exportable gradient map active; preserve other layers.
+        # Use the standard UVMap as the active and render-active UV set.
         obj.data.uv_layers.active=obj.data.uv_layers.get(UV_NAME)
         obj.data.uv_layers.get(UV_NAME).active_render=True
     return count
@@ -1006,9 +1012,18 @@ def adjust_uvs(context, action, gradient_only=False):
     s=context.scene.gradient_mapper
     count=0
     for obj,bm,faces in targets(context):
-        uv=bm.loops.layers.uv.get(UV_NAME) if gradient_only else uv_layer(bm)
+        uv = uv_layer(bm)
         if uv is None:
             continue
+        if gradient_only:
+            # UVMap is also present on ordinary untextured meshes, so the
+            # automatic hover tools must check actual gradient metadata.
+            mapped = bm.loops.layers.int.get(MODE)
+            if mapped is None:
+                continue
+            faces = [face for face in faces if all(loop[mapped] for loop in face.loops)]
+            if not faces:
+                continue
         if action=='INDEX' and not s.image:
             raise ValueError("Generate or load a gradient map first.")
         loops=[l for f in faces for l in f.loops]
@@ -1164,10 +1179,8 @@ def select_band(context, index):
         x_mode=bm.loops.layers.int.get(U_MODE)
         touched=0
         for f in faces:
-            # Leave unassigned faces alone if the add-on tracks their status.
-            # Imported meshes with a dedicated GradientUV but no metadata are
-            # treated as already mapped.
-            if mode is not None and not all(l[mode] for l in f.loops):
+            # UVMap alone no longer identifies a gradient-mapped face.
+            if mode is None or not all(l[mode] for l in f.loops):
                 continue
             for l in f.loops:
                 local=l[x_local] if x_local is not None else .5
@@ -1219,8 +1232,8 @@ class EditOperator:
 class GM_OT_AssignMaterial(EditOperator, bpy.types.Operator):
     bl_idname = "gm.assign_material_selected"
     bl_label = "Assign Material to Selected"
-    bl_description = ("Put the shared Gradient Mapper material in the first material "
-                      "slot and assign it to selected faces without replacing mapped UVs")
+    bl_description = ("Replace the mesh's material slots with one Principled BSDF atlas "
+                      "material and initialize only unmapped selected UVMap corners")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1229,7 +1242,7 @@ class GM_OT_AssignMaterial(EditOperator, bpy.types.Operator):
         except ValueError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Assigned Gradient Mapper material to {count} selected faces (slot 1)")
+        self.report({'INFO'}, f"Assigned one Gradient Mapper material (slot 1); {count} selected faces")
         return {'FINISHED'}
 
 
@@ -1354,7 +1367,7 @@ class GM_OT_HoverWheel(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context):
-        # Only the dedicated GradientUV layer is safe for automatic editing.
+        # Auto-adjust only corners marked as mapped on the standard UVMap.
         if not adjust_uvs(context, self.action, gradient_only=True):
             return {'CANCELLED', 'PASS_THROUGH'}
         context.area.tag_redraw()
@@ -1518,6 +1531,7 @@ class GM_PT_Panel(bpy.types.Panel):
         box.prop(s,"x_scale",text="X Scale")
         box=layout.box()
         box.label(text="Apply Material")
+        box.label(text="One material slot | UVMap", icon='INFO')
         col=box.column(align=True)
         col.enabled=context.mode=='EDIT_MESH' and bool(s.image)
         col.operator("gm.assign_material_selected", text="Assign Material to Selected", icon='MATERIAL')
@@ -1577,7 +1591,6 @@ class GM_PT_Panel(bpy.types.Panel):
             box.prop(s,"solid_value")
             box.prop(s,"repeats")
             box.prop(s,"phase")
-            box.prop(s,"assign_material")
             box.operator("gm.adjust_uv",text="Normalize Y").action='NORMALIZE'
 
 CLASSES=(GM_Color, GM_Settings, GM_OT_Generate, GM_OT_GeneratePreset, GM_OT_Load, GM_OT_Save, GM_OT_SelectBand, GM_OT_BandPage, GM_OT_Index,

@@ -30,7 +30,9 @@ original_uvs = [tuple(loop[uv].uv) for loop in face.loops]
 mat = obj.data.materials[0]
 assert mat.get('gm_material')
 assert face.material_index == 0
-assert obj.data.materials[other.material_index] is None
+assert other.material_index == 0
+assert len(obj.data.materials) == 1
+assert list(bm.loops.layers.uv.keys()) == ['UVMap']
 nodes, links = mat.node_tree.nodes, mat.node_tree.links
 tex = nodes.get('Gradient Map')
 out = next(node for node in nodes if node.type == 'OUTPUT_MATERIAL')
@@ -106,7 +108,9 @@ assert tex.extension == 'REPEAT'
 assert [tuple(loop[uv].uv) for loop in face.loops] == original_uvs
 assert len([m for m in bpy.data.materials if m.get('gm_material')]) == 1
 assert face.material_index == 0
-assert obj.data.materials[other.material_index] is None
+assert other.material_index == 0
+assert len(obj.data.materials) == 1
+assert list(bm.loops.layers.uv.keys()) == ['UVMap']
 
 # The enforcement never modifies unrelated materials.
 unrelated = bpy.data.materials.new('Unrelated emission')

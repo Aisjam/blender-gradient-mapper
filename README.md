@@ -1,6 +1,6 @@
 [← Back to Aisjam's Blender Tools](https://github.com/Aisjam/Blender)
 
-# Gradient Mapper — v0.5.6
+# Gradient Mapper — v0.5.7
 
 Selection-driven gradient atlas texturing for Blender. Apply stylised, top-down
 UV shading to selected mesh faces, with raycast ambient occlusion, bend-aware topology flow, viewport screen
@@ -58,36 +58,22 @@ verified.
 - The shared material uses Principled BSDF, with the gradient atlas connected
   to Base Color, linear filtering and extend addressing. It responds to scene
   lighting and can be adjusted using the usual Principled BSDF controls.
-  One material is created per image, not per band/profile. Applying a profile
-  assigns it only to selected faces; other materials are retained and their
-  face assignments are remapped when slot order changes. Every application
-  enforces a non-emissive Principled BSDF surface, including previously
-  customized legacy emission or mixed-shader Gradient Mapper materials.
-  Competing shader nodes are removed; compatible Principled settings and
-  non-shader helper nodes are retained. Set your game material to unlit if
-  you want the baked appearance without additional lighting.
+  One material is created per image, not per band/profile. Each affected
+  mesh has exactly **one material slot** (slot 1, index 0); all its faces use
+  that shared material. Only selected faces have their gradient coordinates
+  rebaked. Every application enforces a non-emissive Principled BSDF surface,
+  including legacy mixed-shader Gradient Mapper materials. Competing shaders
+  are removed; compatible Principled settings and non-shader helpers remain.
 
-
-## Assign Material to Selected (v0.5.2)
+## Assign Material to Selected (v0.5.7)
 
 In Edit Mode, select mesh faces, then click **Apply Material → Assign Material to Selected**.
-This assigns the gradient atlas material to those faces using **Blender material slot 1
-(internal index 0)** without regenerating already-mapped UVs or AO. If the selected
-faces were not mapped, their GradientUV coordinates are initialised to the current
-index and the solid midtone (Y = Solid Y), ready for subsequent profile baking.
-
-The previous add-on could create a blank first slot and append the gradient material
-to the second. This is fixed: applying a material profile also places the shared
-material into the first slot. If another material is already in the first slot,
-slot contents and all face material indices are swapped so **unselected faces
-retain their previous material**. Where an object initially has no material
-slots and only some faces are selected, an additional empty fallback slot is
-used to keep the remaining faces visually unchanged. The selected faces always
-use slot index 0.
-
-The button can also repair meshes textured with earlier versions, moving an
-existing gradient material from slot 2 or later to the first slot without
-creating a duplicate material.
+This replaces the affected mesh's material slots with the single atlas material
+in **slot 1 (index 0)**. Other material assignments on that mesh are removed
+from its slots, not from Blender's material library. Unselected faces keep
+their UV coordinates; they also use the sole material. Already-mapped selected
+faces retain their UVs and AO; unmapped selected faces receive the chosen
+band's solid midtone.
 
 ## Apply Material
 
@@ -176,11 +162,14 @@ The projection is still UV-based and uses your chosen material profile. Topology
 Flow is a geodesic edge-distance *approximation*, not a full seam-aware UV
 unwrapper, and complicated sleeve branches can require separate face selections.
 
-All profiles use standard UV coordinates on the **GradientUV** layer. Existing
-UV maps remain intact; the first application copies the prior active UV layer
-into the new one so unselected faces retain their coordinates. The dedicated
-layer is set active and render-active for export. UV tools use GradientUV when
-present, otherwise the active UV map.
+All profiles use the standard **UVMap** layer directly. The add-on reuses
+an existing UVMap, renames the active UV layer if UVMap does not exist, or
+creates UVMap only if the mesh has no UV layers. It never creates a second UV
+set. Reapplying an older Gradient Mapper material migrates the legacy
+GradientUV coordinates into UVMap and removes the old add-on layer. If both
+maps exist, mapped corners are transferred and unmapped corners retain their
+original coordinates. Other pre-existing, user-created UV layers are not
+deleted. UVMap is active and render-active for export.
 
 
 ### X Scale (v0.5.2)
@@ -234,8 +223,8 @@ the selected mean, preserving that mean unless values are clipped.
 
 In Edit Mode, select gradient-mapped faces, then move your mouse over the
 **Gradient Mapper** N-panel tab. Hover Scroll is on by default. No shortcut
-or confirmation is required; each notch immediately adjusts the dedicated
-GradientUV layer. Move off the tab and the wheel returns to normal.
+or confirmation is required; each notch immediately adjusts mapped faces on
+UVMap. Move off the tab and the wheel returns to normal.
 
 | Input while hovering | Action |
 |---|---|
@@ -248,7 +237,7 @@ GradientUV layer. Move off the tab and the wheel returns to normal.
 
 Scrolling up brightens/increases contrast; down darkens/decreases contrast.
 Turn off **Hover Scroll** to restore normal panel scrolling. Other tabs,
-Object Mode, a hidden sidebar, and selections without GradientUV retain
+Object Mode, a hidden sidebar, and unmapped selections retain
 normal wheel behaviour. Automatic hover requires Blender's active sidebar
 tab detection; on versions without it, use the manual shortcut.
 

@@ -58,7 +58,8 @@ selected_before=[tuple(l[old_uv].uv) for l in f.loops]
 assert bpy.ops.gm.select_band(index=2)=={'FINISHED'}
 assert s.index==2 and s.band_page==0
 assert [tuple(l[old_uv].uv) for l in f.loops]==selected_before
-assert bm.loops.layers.uv.get(gm.UV_NAME) is None
+assert bm.loops.layers.uv.get(gm.UV_NAME).name == old_uv.name == 'UVMap'
+assert len(bm.loops.layers.uv) == 1
 s.ao_enabled=False
 assert bpy.ops.gm.apply_material(profile="Diffuse")=={'FINISHED'}
 bm=bmesh.from_edit_mesh(obj.data)
@@ -69,8 +70,9 @@ assert [tuple(l[old_uv].uv) for l in other.loops]==before
 assert [tuple(l[uv].uv) for l in other.loops]==before
 assert f.material_index == 0
 assert obj.data.materials[0].get('gm_material')
-assert other.material_index != 0
-assert obj.data.materials[other.material_index] is None
+assert other.material_index == 0
+assert len(obj.data.materials) == 1
+assert len(bm.loops.layers.uv) == 1
 # A direct assign works on an already-mapped face without changing its UVs.
 original_uvs=[tuple(l[uv].uv) for l in f.loops]
 assert bpy.ops.gm.assign_material_selected()=={'FINISHED'}

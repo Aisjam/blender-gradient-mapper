@@ -188,7 +188,7 @@ for x in range(128):
     assert abs(pixels[pixel]-((x*3)//128)/8)<1e-7,(x,pixels[pixel])
 print('Square atlas size and band-pixel tests passed')
 
-# v0.5.1: isolate the pure material slot swap logic with lightweight stubs.
+# v0.5.7: enforce one material on all faces regardless of selection/history.
 from types import SimpleNamespace as Namespace
 names = {'material_slot'}
 funcs = [n for n in ast.parse(SOURCE.read_text()).body
@@ -198,39 +198,24 @@ exec(compile(ast.Module(body=funcs, type_ignores=[]), str(SOURCE), 'exec'), slot
 slot = slot_ns['material_slot']
 class Face:
     def __init__(self, i=0): self.material_index = i
-class MeshMaterials(list): pass
-class MeshData:
-    def __init__(self, materials): self.materials = MeshMaterials(materials)
 class Obj:
-    def __init__(self, materials): self.data = MeshData(materials)
+    def __init__(self, materials):
+        self.data = Namespace(materials=list(materials))
+        self.material_slots = [Namespace(link='OBJECT')]
+        self.active_material_index = 2
+
 gradient = object(); original = object()
-# New mesh, all faces selected: one slot only.
-f0, f1 = Face(), Face()
-obj = Obj([])
-assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0, f1]) == 0
-assert obj.data.materials == [gradient]
-# New mesh, subset selected: blank fallback keeps unselected faces unchanged.
-f0, f1 = Face(), Face()
-obj = Obj([])
-assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
-assert obj.data.materials == [gradient, None]
-assert (f0.material_index, f1.material_index) == (1, 1)
-f0.material_index = 0  # caller now assigns selected face to first slot
-# Mesh with another material in first slot: swap existing assignments.
-f0, f1 = Face(), Face()
-obj = Obj([original])
-assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
-assert obj.data.materials == [gradient, original]
-assert (f0.material_index, f1.material_index) == (1, 1)
-# Old v0.5.0 material in second slot: reuse it, do not duplicate.
-f0, f1 = Face(1), Face(0)
-obj = Obj([None, gradient])
-assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
-assert obj.data.materials == [gradient, None]
-assert (f0.material_index, f1.material_index) == (0, 1)
-assert slot(obj, gradient, Namespace(faces=[f0, f1]), [f0]) == 0
-assert len(obj.data.materials) == 2
-print('Material slot remapping tests passed')
+for materials in ([], [original], [None, gradient], [original, gradient, None], [gradient]):
+    f0, f1 = Face(1), Face(2)
+    obj = Obj(materials)
+    bm = Namespace(faces=[f0, f1])
+    for _ in range(2):
+        assert slot(obj, gradient, bm) == 0
+        assert obj.data.materials == [gradient]
+        assert obj.material_slots[0].link == 'DATA'
+        assert obj.active_material_index == 0
+        assert (f0.material_index, f1.material_index) == (0, 0)
+print('Single material slot tests passed')
 
 # v0.5.2: AO amplification is nonlinear but monotonic, with exact endpoints.
 ao_funcs = [n for n in ast.parse(SOURCE.read_text()).body
